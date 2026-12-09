@@ -21,7 +21,7 @@ Streamlit secrets.toml format:
 
 import json
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -356,11 +356,19 @@ def fetch_yoy_ndvi_rows(
     end_year: Optional[int] = None,
     window_start: Tuple[int, int] = MAR_APR_START,
     window_end: Tuple[int, int] = MAR_APR_END,
+    termination_date: Optional[date] = None,
 ) -> list:
     """
     Mean field NDVI for the early-season window (default March 15 - April 20,
     see MAR_APR_START/MAR_APR_END) of each year from start_year through
-    end_year (default: current year). One GEE fetch per year; a year whose
+    end_year (default: current year).
+
+    When termination_date is given, the window instead follows it: the same
+    20 days ending on that month/day (termination - 20 through termination,
+    matching the app's scoring window) in every year. window_start/window_end
+    are ignored in that case. Feb 29 maps to Feb 28 in non-leap years.
+
+    One GEE fetch per year; a year whose
     fetch fails or returns no valid pixels is skipped, matching the original
     inline app behavior.
 
@@ -374,10 +382,17 @@ def fetch_yoy_ndvi_rows(
     rows = []
     for yr in range(start_year, end_year + 1):
         try:
+            if termination_date is not None:
+                try:
+                    yr_to = datetime(yr, termination_date.month, termination_date.day)
+                except ValueError:  # Feb 29 in a non-leap year
+                    yr_to = datetime(yr, 2, 28)
+                yr_from = yr_to - timedelta(days=20)
+            else:
+                yr_from = datetime(yr, *window_start)
+                yr_to   = datetime(yr, *window_end)
             arr, _, _, _ = fetch_ndvi_for_field(
-                boundary_gdf,
-                date_from=datetime(yr, *window_start),
-                date_to=datetime(yr, *window_end),
+                boundary_gdf, date_from=yr_from, date_to=yr_to,
             )
             valid = arr[~np.isnan(arr)]
             if valid.size > 0:

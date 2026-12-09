@@ -390,13 +390,14 @@ if ndvi_mode == "Auto (Sentinel-2 API)":
             # Year-over-year comparison chart
             if yoy_compare:
                 with st.spinner("Pulling year-over-year NDVI via GEE (30-60s)..."):
-                    yoy_rows = fetch_yoy_ndvi_rows(field_boundary)
+                    yoy_rows = fetch_yoy_ndvi_rows(field_boundary, termination_date=termination_date)
                     # Cache for the producer report so generating it doesn't
                     # re-run the per-year GEE fetches. Keyed to the boundary
                     # so a newly loaded field never reuses a stale cache.
                     st.session_state.yoy_ndvi_rows = yoy_rows or None
                     st.session_state.yoy_ndvi_bkey = str(
-                        [round(v, 6) for v in field_boundary.total_bounds])
+                        [round(v, 6) for v in field_boundary.total_bounds]
+                    ) + f"|{termination_date}"
                     if yoy_rows:
                         fig_yoy = build_yoy_ndvi_figure(yoy_rows)
                         st.subheader("📈 Year-over-Year NDVI Trend")
@@ -1561,14 +1562,14 @@ with col_prod:
                 # shared function. Failures (e.g. GEE not configured in upload
                 # mode) just omit the chart section. CDL rotation rows were
                 # already fetched per-boundary above (Previous-crop prefill).
-                _bkey = str([round(v, 6) for v in field_boundary.total_bounds])
+                _bkey = str([round(v, 6) for v in field_boundary.total_bounds]) + f"|{termination_date}"
                 _yoy_rows = (
                     st.session_state.get("yoy_ndvi_rows")
                     if st.session_state.get("yoy_ndvi_bkey") == _bkey else None
                 )
                 if not _yoy_rows and SENTINEL_AVAILABLE:
                     try:
-                        _yoy_rows = fetch_yoy_ndvi_rows(field_boundary)
+                        _yoy_rows = fetch_yoy_ndvi_rows(field_boundary, termination_date=termination_date)
                         st.session_state.yoy_ndvi_rows = _yoy_rows or None
                         st.session_state.yoy_ndvi_bkey = _bkey
                     except Exception:
