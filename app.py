@@ -1567,15 +1567,33 @@ with col_prod:
                     st.session_state.get("yoy_ndvi_rows")
                     if st.session_state.get("yoy_ndvi_bkey") == _bkey else None
                 )
+                _yoy_note = None
                 if not _yoy_rows and SENTINEL_AVAILABLE:
                     try:
                         _yoy_rows = fetch_yoy_ndvi_rows(field_boundary, termination_date=termination_date)
                         st.session_state.yoy_ndvi_rows = _yoy_rows or None
                         st.session_state.yoy_ndvi_bkey = _bkey
-                    except Exception:
+                    except Exception as _yoy_exc:
                         _yoy_rows = None
+                        _yoy_note = f"Year-over-year comparison unavailable: {_yoy_exc}"
+                if SENTINEL_AVAILABLE and _yoy_note is None:
+                    if not _yoy_rows:
+                        _yoy_note = ("Year-over-year comparison unavailable: no usable "
+                                     "cloud-free Sentinel-2 scenes in this window for any year.")
+                    else:
+                        _missing = sorted(set(range(2023, datetime.now().year + 1))
+                                          - {r["Year"] for r in _yoy_rows})
+                        if _missing:
+                            _yoy_note = ("No usable cloud-free scenes in this window for: "
+                                         + ", ".join(str(y) for y in _missing) + ".")
+                if termination_date:
+                    _yoy_label = (f"{termination_date - timedelta(days=20):%b %d} – "
+                                  f"{termination_date:%b %d}")
+                else:
+                    _yoy_label = None
                 pdf_bytes = generate_producer_report(
-                    **_pdf_kwargs, yoy_rows=_yoy_rows, cdl_rotation=_cdl_rotation)
+                    **_pdf_kwargs, yoy_rows=_yoy_rows, cdl_rotation=_cdl_rotation,
+                    yoy_window_label=_yoy_label, yoy_note=_yoy_note)
                 st.download_button(
                     label="⬇️ Download Producer Report PDF",
                     data=pdf_bytes,

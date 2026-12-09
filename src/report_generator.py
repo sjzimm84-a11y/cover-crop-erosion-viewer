@@ -1287,6 +1287,8 @@ def generate_producer_report(
     scene_count: Optional[int] = None,
     yoy_rows: Optional[List[Dict[str, Any]]] = None,
     cdl_rotation: Optional[List[Dict[str, Any]]] = None,
+    yoy_window_label: Optional[str] = None,
+    yoy_note: Optional[str] = None,
 ) -> bytes:
     """
     Simplified single-page PDF field summary for producers.
@@ -1295,6 +1297,10 @@ def generate_producer_report(
     yoy_rows: optional [{"Year": 2023, "Mean NDVI": 0.300}, ...] from
     gee_ndvi_utils.fetch_yoy_ndvi_rows — when present, a year-over-year
     early-season NDVI chart is embedded after the stand assessment section.
+    yoy_window_label: e.g. "Oct 31 – Nov 20" — the same-days window used for
+    every year; None keeps the default "March 15 – April 20" wording.
+    yoy_note: optional text shown in place of / under the chart when the
+    comparison failed or some years had no usable scenes.
 
     cdl_rotation: optional rows from cdl_utils.get_cdl_rotation_rows — when
     present, a "Recent Crop Rotation (USDA CDL)" table is inserted after the
@@ -1803,17 +1809,25 @@ def generate_producer_report(
     # -----------------------------------------------------------------------
     # 7. YEAR-OVER-YEAR EARLY-SEASON NDVI — recolored single-hue chart
     # -----------------------------------------------------------------------
-    if yoy_rows:
+    _yoy_win = yoy_window_label or "March 15 – April 20"
+    if yoy_rows or yoy_note:
         story.append(Paragraph(
-            "Year-over-Year Early-Season NDVI (March–April)", section_style))
+            f"Year-over-Year NDVI ({yoy_window_label})" if yoy_window_label
+            else "Year-over-Year Early-Season NDVI (March–April)", section_style))
+    if not yoy_rows and yoy_note:
+        story.append(Paragraph(f"<i>{yoy_note}</i>", small_style))
+        story.append(Spacer(1, 6))
+    if yoy_rows:
         yoy_png = generate_yoy_ndvi_chart_image(yoy_rows)
         _yoy_img = _fit_image_flowable(yoy_png, 5.0 * inch, 2.2 * inch)
         story.append(_yoy_img)
         story.append(Paragraph(
-            "<i>Mean field NDVI for the March 15 – April 20 early-season window "
+            f"<i>Mean field NDVI for the {_yoy_win} window "
             "of each year, Sentinel-2 via Google Earth Engine.</i>",
             small_style,
         ))
+        if yoy_note:
+            story.append(Paragraph(f"<i>{yoy_note}</i>", small_style))
         story.append(Spacer(1, 6))
 
     # -----------------------------------------------------------------------
@@ -2004,9 +2018,10 @@ def generate_producer_report(
     ]
     if yoy_rows:
         footer_lines.insert(-1, (
-            "NDVI window: March 15 – April 20. Chosen to capture rye "
-            "biomass-accumulation phase between dormancy and typical "
-            "pre-termination."
+            f"Year-over-year NDVI window: {_yoy_win}"
+            + ("" if yoy_window_label else
+               ". Chosen to capture rye biomass-accumulation phase between "
+               "dormancy and typical pre-termination.")
         ))
     if cdl_rotation:
         footer_lines.insert(-1, (
