@@ -465,7 +465,7 @@ def build_zone_risk_chart(
     return fig
 
 
-def build_yoy_ndvi_figure(yoy_rows: list):
+def build_yoy_ndvi_figure(yoy_rows: list, window_label: str = "Mar 15–Apr 20"):
     """
     Year-over-year early-season NDVI bar chart (Plotly figure).
 
@@ -476,11 +476,12 @@ def build_yoy_ndvi_figure(yoy_rows: list):
     Plotly figure itself cannot be exported to PNG).
 
     yoy_rows: [{"Year": 2023, "Mean NDVI": 0.300}, ...]
+    window_label: the same-days window used for every year, shown in the title.
     """
     yoy_df = pd.DataFrame(yoy_rows)
     fig_yoy = px.bar(
         yoy_df, x="Year", y="Mean NDVI",
-        title="Early-Season NDVI Trend (Mar 15–Apr 20)",
+        title=f"Year-over-Year NDVI Trend ({window_label})",
         color="Mean NDVI",
         color_continuous_scale="RdYlGn",
         text="Mean NDVI",

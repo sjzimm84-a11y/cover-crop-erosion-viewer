@@ -399,7 +399,10 @@ if ndvi_mode == "Auto (Sentinel-2 API)":
                         [round(v, 6) for v in field_boundary.total_bounds]
                     ) + f"|{termination_date}"
                     if yoy_rows:
-                        fig_yoy = build_yoy_ndvi_figure(yoy_rows)
+                        _yoy_lbl = (f"{termination_date - timedelta(days=20):%b %d} – "
+                                    f"{termination_date:%b %d}"
+                                    if termination_date else "Mar 15–Apr 20")
+                        fig_yoy = build_yoy_ndvi_figure(yoy_rows, window_label=_yoy_lbl)
                         st.subheader("📈 Year-over-Year NDVI Trend")
                         st.plotly_chart(fig_yoy, width='stretch')
 
