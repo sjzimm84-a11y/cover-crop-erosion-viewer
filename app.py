@@ -1535,6 +1535,12 @@ with col_f:
         "Previous crop (optional)",
         value=(_cdl_prev["crop"] if _cdl_prev else ""),
         placeholder="e.g. Corn, Soybeans",
+        # A new field or season gets its own box, so a typed crop never carries over
+        key="|".join([
+            "previous_crop", _cdl_bkey,
+            str(termination_date.year if termination_date else ""),
+            _cdl_prev["crop"] if _cdl_prev else "",
+        ]),
         help=(
             f"Auto-filled from USDA CDL {_cdl_prev['year']} "
             f"({_cdl_prev['crop']}, {_cdl_prev['pct']:.0f}% pixel share). "
@@ -1682,6 +1688,17 @@ with col_sum:
                 st.error(f"PDF generation failed: {pdf_exc}")
     if termination_date is None:
         st.caption("Enter a cover crop termination date in the sidebar first.")
+    else:
+        _crop = pdf_previous_crop.strip()
+        _residue_crop = next(
+            (c for c in ("corn", "soybean")
+             if residue_system.startswith(f"No-till {c}")), None)
+        if not _crop:
+            st.warning(f"Previous crop is blank, so the summary will show no crop "
+                       f"for Fall {termination_date.year}.")
+        elif _residue_crop and _residue_crop not in _crop.lower():
+            st.warning(f"Previous crop is “{_crop}” but the sidebar residue system is "
+                       f"“{residue_system}”. The erosion numbers use the residue system.")
 
 if SHOW_45Z_REPORT:
     with col_45z:

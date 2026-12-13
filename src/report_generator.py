@@ -2051,7 +2051,6 @@ _PS_RISK_CLASSES = [  # zone value, name, hex (matches generate_risk_zone_map_im
     (2, "Moderate", "#FACC15"),
     (1, "Low",      "#22C55E"),
 ]
-_PS_RESIDUE_CROPS = {"No-till corn": "Corn", "No-till soybeans": "Soybeans"}
 
 
 def _ps_fit_text(text: str, font: str, size: float, max_w: float) -> str:
@@ -2076,15 +2075,11 @@ def _ps_paragraph(c, text, x, top, width, font="Helvetica", size=_PS_MIN_PT,
     return top - height
 
 
-def _ps_history_crop(year, season_year, previous_crop, residue_system, cdl_rotation) -> str:
+def _ps_history_crop(year, season_year, previous_crop, cdl_rotation) -> str:
     """Summer crop preceding the cover crop of fall `year`."""
     if year == season_year:
-        if previous_crop:
-            return previous_crop
-        for prefix, crop in _PS_RESIDUE_CROPS.items():
-            if (residue_system or "").startswith(prefix):
-                return crop
-        return "—"
+        # Only what the user entered; the residue dropdown is not a crop record
+        return (previous_crop or "").strip() or "—"
     for row in cdl_rotation or []:
         if row.get("year") == year and row.get("dominant_pct") is not None:
             label = row.get("label", "")
@@ -2144,7 +2139,6 @@ def generate_producer_summary(
     jotform_url: str = "https://form.jotform.com/REPLACE_ME",
     acres_per_pixel: float = (10.0 ** 2) / 4046.86,
     previous_crop: Optional[str] = None,
-    residue_system: Optional[str] = None,
     scene_count: Optional[int] = None,
     ndvi_scene_from=None,
     ndvi_scene_to=None,
@@ -2303,8 +2297,7 @@ def generate_producer_summary(
         c.setFont("Helvetica-Bold", _PS_MIN_PT)
         c.drawString(left, y, f"Fall {row['year']}")
         c.setFont("Helvetica", _PS_MIN_PT)
-        crop = _ps_history_crop(row["year"], season_year, previous_crop,
-                                residue_system, cdl_rotation)
+        crop = _ps_history_crop(row["year"], season_year, previous_crop, cdl_rotation)
         c.drawString(left + 74, y, _ps_fit_text(crop, "Helvetica", _PS_MIN_PT, 116))
         pct = row.get("pct_above_020")
         c.setFillColor(colors.HexColor("#EEF0F2" if pct is not None else "#D0D7DE"))

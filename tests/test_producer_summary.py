@@ -107,3 +107,12 @@ def test_cca_and_producer_reports_still_build():
     for build in (generate_field_report, generate_producer_report):
         pdf = build(**common)
         assert pdf is not None and pdf.startswith(b"%PDF")
+
+
+def test_current_fall_crop_is_only_what_was_entered():
+    from src.report_generator import _ps_history_crop
+
+    cdl = [{"year": 2025, "label": "Corn", "dominant_class": "Corn", "dominant_pct": 98.0}]
+    assert _ps_history_crop(2026, 2026, "Soybeans", cdl) == "Soybeans"
+    assert _ps_history_crop(2026, 2026, None, cdl) == "—"
+    assert _ps_history_crop(2025, 2026, "Soybeans", cdl) == "Corn"
