@@ -17,13 +17,23 @@ Dependencies: reportlab (already in requirements via PDF skill)
 
 import io
 from datetime import datetime
+from xml.sax.saxutils import escape
 from typing import Any, Dict, List, Optional
 
 import numpy as np
+import qrcode
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 from matplotlib.colors import ListedColormap
 
+from src.field_messages import (
+    COVER_NDVI,
+    cover_status_line,
+    field_message,
+    is_good_cover,
+    pct_above_020 as pct_cover_above_020,
+    weighted_reduction_pct,
+)
 from src.qc_utils import qc_signals, valid_tier
 
 from reportlab.lib.pagesizes import letter
@@ -32,6 +42,7 @@ from reportlab.lib.units import inch
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.platypus import (
     SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
     Image as RLImage, HRFlowable, PageBreak, Flowable,
@@ -120,6 +131,8 @@ def generate_zone_map_image(
     width_px: int = 600,
     height_px: int = 400,
     array_shape: tuple = None,
+    legend: bool = True,
+    nodata_rgb: int = 240,
 ) -> bytes:
     """
     Generate a 3-zone NDVI map PNG for embedding in PDF.
@@ -138,7 +151,7 @@ def generate_zone_map_image(
     rgb[low_mask]      = [249, 115,  22]   # orange
     rgb[marginal_mask] = [ 56, 189, 248]   # steel blue
     rgb[good_mask]     = [250, 204,  21]   # yellow
-    rgb[nodata_mask]   = [240, 240, 240]   # light gray for nodata
+    rgb[nodata_mask]   = nodata_rgb        # light gray by default
 
     if array_shape is not None:
         _r, _c = array_shape[0], array_shape[1]
@@ -158,13 +171,14 @@ def generate_zone_map_image(
         mpatches.Patch(color="#38BDF8", label=f"Marginal ({ndvi_threshold:.2f}–{marginal_upper:.2f})"),
         mpatches.Patch(color="#FACC15", label=f"Good cover (NDVI > {marginal_upper:.2f})"),
     ]
-    ax.legend(
-        handles=patches,
-        loc="lower left",
-        fontsize=8,
-        framealpha=0.85,
-        edgecolor="#cccccc",
-    )
+    if legend:
+        ax.legend(
+            handles=patches,
+            loc="lower left",
+            fontsize=8,
+            framealpha=0.85,
+            edgecolor="#cccccc",
+        )
 
     fig.tight_layout(pad=0.2)
 
@@ -237,6 +251,8 @@ def generate_risk_zone_map_image(
     width_px: int = 600,
     height_px: int = 400,
     array_shape: tuple = None,
+    legend: bool = True,
+    nodata_rgb: int = 240,
 ) -> bytes:
     """Generate Risk Index zone map PNG (zones 1–4) for embedding in PDF."""
     _ZONE_RGB = {
@@ -246,7 +262,7 @@ def generate_risk_zone_map_image(
         4: [239,  68,  68],   # red    — Critical
     }
     h, w = risk_zone_array.shape
-    rgb = np.full((h, w, 3), 240, dtype=np.uint8)   # light gray = nodata
+    rgb = np.full((h, w, 3), nodata_rgb, dtype=np.uint8)   # nodata
     for val, color in _ZONE_RGB.items():
         m = risk_zone_array == val
         rgb[m] = color
@@ -272,8 +288,9 @@ def generate_risk_zone_map_image(
         mpatches.Patch(color=[c / 255 for c in [250, 204,  21]], label="Moderate (0.3\u20130.7)"),
         mpatches.Patch(color=[c / 255 for c in [ 34, 197,  94]], label="Low (<0.3)"),
     ]
-    ax.legend(handles=patches, loc="lower left", fontsize=8,
-              framealpha=0.85, edgecolor="#cccccc")
+    if legend:
+        ax.legend(handles=patches, loc="lower left", fontsize=8,
+                  framealpha=0.85, edgecolor="#cccccc")
 
     fig.tight_layout(pad=0.2)
     buf = io.BytesIO()
@@ -785,8 +802,7 @@ def generate_field_report(
     biomass_lbac   = biomass_kgha * 0.891
     biomass_low    = max(0, round(biomass_lbac * 0.6 / 50) * 50)
     biomass_high   = round(biomass_lbac * 1.4 / 50) * 50
-    valid_px       = ndvi_array[~np.isnan(ndvi_array)]
-    pct_above_020  = (np.sum(valid_px > 0.20) / valid_px.size * 100) if valid_px.size > 0 else 0.0
+    pct_above_020  = pct_cover_above_020(ndvi_array)
     image_date_str = ndvi_scene_date if ndvi_scene_date else (ndvi_date_to if ndvi_date_to else "Upload date unknown")
 
     cover_status = (
@@ -795,9 +811,8 @@ def generate_field_report(
         f"\u26a0\ufe0f NDVI {ndvi_mean_val:.3f} \u2014 inadequate cover"
     )
     ground_cover_status = (
-        "\u2705 Estimated adequate cover zones based on NDVI threshold \u2014 field verification recommended"
-        if pct_above_020 > 50 else
-        "\u26a0\ufe0f Estimated adequate cover zones below 50% of field \u2014 field verification recommended"
+        ("\u2705 " if is_good_cover(pct_above_020) else "\u26a0\ufe0f ")
+        + cover_status_line(pct_above_020)
     )
     _term_status = termination_date if termination_date else "\u23f3 Pending \u2014 document at termination"
 
@@ -1737,8 +1752,7 @@ def generate_producer_report(
     biomass_lbac   = biomass_kgha * 0.891
     biomass_low    = max(0, round(biomass_lbac * 0.6 / 50) * 50)
     biomass_high   = round(biomass_lbac * 1.4 / 50) * 50
-    valid_px       = ndvi_array[~np.isnan(ndvi_array)]
-    pct_above_020  = (np.sum(valid_px > 0.20) / valid_px.size * 100) if valid_px.size > 0 else 0.0
+    pct_above_020  = pct_cover_above_020(ndvi_array)
     image_date_str = ndvi_scene_date if ndvi_scene_date else (ndvi_date_to if ndvi_date_to else "Upload date unknown")
 
     cover_status = (
@@ -1746,20 +1760,7 @@ def generate_producer_report(
         if ndvi_mean_val > 0.20 else
         f"⚠️ NDVI {ndvi_mean_val:.3f} — inadequate cover"
     )
-    if pct_above_020 > 75:
-        ground_cover_status = f"{pct_above_020:.0f}% of field NDVI > 0.20 — Uniform cover"
-    elif pct_above_020 >= 50:
-        ground_cover_status = f"{pct_above_020:.0f}% of field NDVI > 0.20 — Adequate cover extent"
-    elif pct_above_020 >= 25:
-        ground_cover_status = (
-            f"{pct_above_020:.0f}% of field NDVI > 0.20 — Patchy cover, "
-            "field verification recommended"
-        )
-    else:
-        ground_cover_status = (
-            f"{pct_above_020:.0f}% of field NDVI > 0.20 — Sparse cover, "
-            "field verification recommended"
-        )
+    ground_cover_status = cover_status_line(pct_above_020)
 
     prod_eqip_data = [
         ["Requirement", "Data Source", "Status"],
@@ -1777,8 +1778,7 @@ def generate_producer_report(
     prod_eqip_table.setStyle(TableStyle(_hdr_ops() + _body_ops()))
     story.append(prod_eqip_table)
     story.append(Paragraph(
-        "<i>Satellite-verified cover crop status. "
-        "Field verification recommended before termination.</i>",
+        "<i>Satellite-verified cover crop status.</i>",
         small_style,
     ))
     story.append(Spacer(1, 4))
@@ -2036,6 +2036,329 @@ def generate_producer_report(
     doc.build(story)
     buf.seek(0)
     return buf.read()
+
+
+# ---------------------------------------------------------------------------
+# PRODUCER SUMMARY — one page, one field, minimum 14 pt text everywhere
+# ---------------------------------------------------------------------------
+
+_PS_MIN_PT = 14
+_PS_MARGIN = 36.0
+_PS_GRAY = colors.HexColor("#57606a")
+_PS_RISK_CLASSES = [  # zone value, name, hex (matches generate_risk_zone_map_image)
+    (4, "Critical", "#EF4444"),
+    (3, "High",     "#F97316"),
+    (2, "Moderate", "#FACC15"),
+    (1, "Low",      "#22C55E"),
+]
+_PS_RESIDUE_CROPS = {"No-till corn": "Corn", "No-till soybeans": "Soybeans"}
+
+
+def _ps_fit_text(text: str, font: str, size: float, max_w: float) -> str:
+    """Truncate with an ellipsis instead of shrinking below the minimum size."""
+    if stringWidth(text, font, size) <= max_w:
+        return text
+    while text and stringWidth(text + "…", font, size) > max_w:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
+def _ps_paragraph(c, text, x, top, width, font="Helvetica", size=_PS_MIN_PT,
+                  color=TEXT_DARK, draw=True) -> float:
+    """Wrapped (pre-escaped) text with its top at `top`; return its bottom.
+    draw=False only measures, so a filled box can be sized first."""
+    style = ParagraphStyle("ps", fontName=font, fontSize=size,
+                           leading=size * 1.2, textColor=color)
+    para = Paragraph(text, style)
+    _, height = para.wrapOn(c, width, 10 * inch)
+    if draw:
+        para.drawOn(c, x, top - height)
+    return top - height
+
+
+def _ps_history_crop(year, season_year, previous_crop, residue_system, cdl_rotation) -> str:
+    """Summer crop preceding the cover crop of fall `year`."""
+    if year == season_year:
+        if previous_crop:
+            return previous_crop
+        for prefix, crop in _PS_RESIDUE_CROPS.items():
+            if (residue_system or "").startswith(prefix):
+                return crop
+        return "—"
+    for row in cdl_rotation or []:
+        if row.get("year") == year and row.get("dominant_pct") is not None:
+            label = row.get("label", "")
+            if label.startswith("Predominantly"):
+                return f"Mostly {row['dominant_class'].lower()}"
+            return "Mixed" if label.startswith("Mixed") else label
+    return "—"
+
+
+def _ps_short_date(value) -> str:
+    if isinstance(value, str):
+        value = datetime.strptime(value, "%b %d, %Y")
+    return f"{value:%b}\u00a0{value.day}"  # never split "Nov 4"
+
+
+def _ps_map_with_legend(c, title, png, x, top, classes, map_h) -> float:
+    """Map on the left of a half-page column, legend on its right.
+
+    classes: [(hex, name, acres, pct)]. Returns the y below the legend.
+    """
+    map_w, gap, legend_w = 146.0, 6.0, 114.0
+    c.setFillColor(TEXT_DARK)
+    c.setFont("Helvetica-Bold", 15)
+    c.drawString(x, top - 14, title)
+    body_top = top - 22
+
+    reader = ImageReader(io.BytesIO(png))
+    iw, ih = reader.getSize()
+    scale = min(map_w / iw, map_h / ih)
+    c.drawImage(reader, x + (map_w - iw * scale) / 2, body_top - ih * scale,
+                width=iw * scale, height=ih * scale)
+
+    lx = x + map_w + gap
+    y = body_top
+    for hex_color, name, acres, pct in classes:
+        c.setFillColor(colors.HexColor(hex_color))
+        c.rect(lx, y - 12, 11, 11, stroke=0, fill=1)
+        c.setFillColor(TEXT_DARK)
+        c.setFont("Helvetica-Bold", _PS_MIN_PT)
+        c.drawString(lx + 16, y - 11, name)
+        c.setFont("Helvetica", _PS_MIN_PT)
+        c.drawString(lx, y - 28,
+                     _ps_fit_text(f"{acres:.1f} ac · {pct:.0f}%", "Helvetica",
+                                  _PS_MIN_PT, legend_w))
+        y -= 40
+    return y
+
+
+def generate_producer_summary(
+    field_name: str,
+    county: str,
+    ndvi_array: np.ndarray,
+    risk_result: Dict[str, Any],
+    risk_zone_array: np.ndarray,
+    season_year: int,
+    history_rows: Optional[List[Dict[str, Any]]] = None,
+    jotform_url: str = "https://form.jotform.com/REPLACE_ME",
+    acres_per_pixel: float = (10.0 ** 2) / 4046.86,
+    previous_crop: Optional[str] = None,
+    residue_system: Optional[str] = None,
+    scene_count: Optional[int] = None,
+    ndvi_scene_from=None,
+    ndvi_scene_to=None,
+    cdl_rotation: Optional[List[Dict[str, Any]]] = None,
+    pixel_aspect: float = 1.0,
+    **_unused,
+) -> bytes:
+    """
+    One-page letter-portrait summary of one field for the producer.
+
+    Accepts the app's shared report kwargs (extras are ignored).
+    history_rows: gee_ndvi_utils.fetch_history_stats() output.
+    ndvi_scene_from/to: datetime or "Nov 01, 2026" strings.
+    pixel_aspect: ground width / height of one raster pixel, so maps of
+    lat/lon rasters are not stretched.
+    """
+    # --- Values ---------------------------------------------------------
+    valid = ~np.isnan(ndvi_array)
+    acres = float(valid.sum()) * acres_per_pixel
+    pct_cover = pct_cover_above_020(ndvi_array)
+
+    zone_counts = risk_result.get("zone_counts", {})
+    zone_total = sum(zone_counts.values())
+    hc_ac = (zone_counts.get(3, 0) + zone_counts.get(4, 0)) * acres_per_pixel
+    mhc_ac = hc_ac + zone_counts.get(2, 0) * acres_per_pixel
+    reduction = weighted_reduction_pct(risk_result.get("zone_erosion_summary", []))
+    message = field_message(risk_result.get("concern_level", "Low"),
+                            pct_cover, hc_ac, mhc_ac, reduction)
+
+    ndvi_mean = float(np.nanmean(ndvi_array))
+    biomass_lbac = max(0.0, (ndvi_mean - 0.10) / 0.40 * 3500) * 0.891
+    biomass_low = max(0, round(biomass_lbac * 0.6 / 50) * 50)
+    biomass_high = round(biomass_lbac * 1.4 / 50) * 50
+
+    # --- Page -----------------------------------------------------------
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=letter, initialFontName="Helvetica",
+                         initialFontSize=_PS_MIN_PT)
+    c.setTitle(f"Cover Crop & Erosion Report — {field_name}")
+    page_w, page_h = letter
+    left = _PS_MARGIN
+    width = page_w - 2 * _PS_MARGIN
+
+    # 1. Header
+    c.setFillColor(TEXT_DARK)
+    c.setFont("Helvetica-Bold", 24)
+    c.drawString(left, page_h - 50, "Cover Crop & Erosion Report")
+    county_name = (county or "").split(",")[0].strip()
+    if county_name.lower().endswith(" county"):
+        county_name = county_name[:-7].strip()
+    subtitle = [field_name]
+    if county_name:
+        subtitle.append(f"{county_name} County, Iowa")
+    subtitle += [f"{acres:.1f} ac", f"Fall {season_year}"]
+    y = _ps_paragraph(c, escape(" · ".join(subtitle)), left, page_h - 57, width,
+                      color=_PS_GRAY)
+
+    # 2. Headline box
+    unit_acres = round(mhc_ac, 1)
+    if reduction is not None and reduction >= 10:
+        big = f"{reduction:.0f}%"
+        line1 = "estimated erosion reduction from this fall's cover crop"
+        line2 = f"{mhc_ac:.1f} of {acres:.1f} ac in moderate-or-higher erosion risk"
+    elif unit_acres > 0:
+        big = f"{unit_acres:.1f} ac"
+        line1 = "in moderate-or-higher erosion risk this fall"
+        line2 = None
+    else:
+        big = "Low"
+        line1 = "erosion risk this fall"
+        line2 = None
+
+    status = cover_status_line(pct_cover)
+    if scene_count:
+        status += f" · {scene_count} clear image{'s' if scene_count != 1 else ''}"
+        if ndvi_scene_from and ndvi_scene_to:
+            first, last = _ps_short_date(ndvi_scene_from), _ps_short_date(ndvi_scene_to)
+            status += f", {first}" if first == last else f", {first}–{last}"
+
+    box_top = y - 6
+    pad = 10.0
+    big_w = stringWidth(big, "Helvetica-Bold", 38)
+    text_x = left + pad + big_w + 14
+    text_w = left + width - pad - text_x
+
+    def _box_text(draw):
+        bottom = _ps_paragraph(c, line1, text_x, box_top - pad, text_w,
+                               font="Helvetica-Bold", size=15, draw=draw)
+        if line2:
+            bottom = _ps_paragraph(c, line2, text_x, bottom - 2, text_w, draw=draw)
+        bottom = min(bottom, box_top - pad - 40)  # clear the 38 pt number
+        return _ps_paragraph(c, escape(status), left + pad, bottom - 4,
+                             width - 2 * pad, color=_PS_GRAY, draw=draw)
+
+    box_bottom = _box_text(False) - pad
+    c.setFillColor(colors.HexColor("#ECF8F0"))
+    c.setStrokeColor(colors.HexColor("#9ED5B0"))
+    c.roundRect(left, box_bottom, width, box_top - box_bottom, 6, stroke=1, fill=1)
+    c.setFillColor(colors.HexColor("#15803D"))
+    c.setFont("Helvetica-Bold", 38)
+    c.drawString(left + pad, box_top - pad - 32, big)
+    _box_text(True)
+
+    # 3. Maps
+    rows, cols = ndvi_array.shape
+    aspect_shape = (rows, max(int(round(cols * pixel_aspect)), 1))
+    risk_png = generate_risk_zone_map_image(
+        risk_zone_array, array_shape=aspect_shape, legend=False, nodata_rgb=255)
+    cover_png = generate_zone_map_image(
+        ndvi_array, COVER_NDVI, array_shape=aspect_shape, legend=False, nodata_rgb=255)
+
+    risk_classes = []
+    for zone, name, hex_color in _PS_RISK_CLASSES:
+        count = zone_counts.get(zone, 0)
+        risk_classes.append((hex_color, name, count * acres_per_pixel,
+                             count / zone_total * 100 if zone_total else 0.0))
+    n_valid = max(int(valid.sum()), 1)
+    good_floor = COVER_NDVI + 0.15
+    cover_classes = []
+    for name, hex_color, mask in (
+        ("Low cover", "#F97316", ndvi_array < COVER_NDVI),
+        ("Marginal",  "#38BDF8", (ndvi_array >= COVER_NDVI) & (ndvi_array < good_floor)),
+        ("Good",      "#FACC15", ndvi_array >= good_floor),
+    ):
+        count = int(mask.sum())
+        cover_classes.append((hex_color, name, count * acres_per_pixel, count / n_valid * 100))
+
+    map_top = box_bottom - 10
+    map_h = 3.25 * inch
+    half = width / 2
+    _ps_map_with_legend(c, "Erosion risk zones", risk_png, left, map_top,
+                        risk_classes, map_h)
+    legend_end = _ps_map_with_legend(c, "Cover crop stand", cover_png, left + half + 2,
+                                     map_top, cover_classes, map_h)
+    bx = left + half + 2 + 152
+    c.setFillColor(TEXT_DARK)
+    c.setFont("Helvetica-Bold", _PS_MIN_PT)
+    c.drawString(bx, legend_end - 16, "Est. biomass")
+    c.setFont("Helvetica", _PS_MIN_PT)
+    c.drawString(bx, legend_end - 33, f"{biomass_low:,}–{biomass_high:,}")
+    c.drawString(bx, legend_end - 50, "lb/ac")
+
+    # 4. Four-year history
+    y = map_top - 22 - map_h - 22
+    c.setFillColor(TEXT_DARK)
+    c.setFont("Helvetica-Bold", 15)
+    c.drawString(left, y, "Four-year history: % of field covered (NDVI > 0.20)")
+    y -= 24
+    if not history_rows:
+        c.setFont("Helvetica", _PS_MIN_PT)
+        c.drawString(left, y, "History unavailable for this report.")
+        y -= 23
+    bar_x, bar_w = left + 196, 214.0
+    for row in sorted(history_rows or [], key=lambda r: r["year"], reverse=True):
+        c.setFillColor(TEXT_DARK)
+        c.setFont("Helvetica-Bold", _PS_MIN_PT)
+        c.drawString(left, y, f"Fall {row['year']}")
+        c.setFont("Helvetica", _PS_MIN_PT)
+        crop = _ps_history_crop(row["year"], season_year, previous_crop,
+                                residue_system, cdl_rotation)
+        c.drawString(left + 74, y, _ps_fit_text(crop, "Helvetica", _PS_MIN_PT, 116))
+        pct = row.get("pct_above_020")
+        c.setFillColor(colors.HexColor("#EEF0F2" if pct is not None else "#D0D7DE"))
+        c.rect(bar_x, y - 3, bar_w, 16, stroke=0, fill=1)
+        if pct is None:
+            c.setFillColor(TEXT_DARK)
+            c.drawString(bar_x + 6, y, "No clear imagery")
+        else:
+            c.setFillColor(colors.HexColor("#22C55E" if pct >= 50 else "#F97316"))
+            c.rect(bar_x, y - 3, bar_w * min(pct, 100) / 100, 16, stroke=0, fill=1)
+            c.setFillColor(TEXT_DARK)
+            c.drawString(bar_x + bar_w + 8, y, f"{pct:.0f}% · NDVI {row['mean_ndvi']:.2f}")
+        y -= 23
+
+    # 5. What this means
+    footer_top = 92.0
+    box_top = y + 8
+    pad = 10.0
+
+    def _what_text(draw):
+        bottom = _ps_paragraph(c, "What this means", left + pad, box_top - 8,
+                               width - 2 * pad, font="Helvetica-Bold", size=15, draw=draw)
+        return _ps_paragraph(c, escape(message), left + pad, bottom - 3,
+                             width - 2 * pad, draw=draw)
+
+    box_bottom = _what_text(False) - 9
+    if box_bottom < footer_top:
+        raise ValueError("Producer Summary content does not fit on one page")
+    c.setFillColor(colors.HexColor("#FFF7E0"))
+    c.setStrokeColor(colors.HexColor("#F2D27A"))
+    c.roundRect(left, box_bottom, width, box_top - box_bottom, 6, stroke=1, fill=1)
+    c.setFillColor(TEXT_DARK)
+    _what_text(True)
+
+    # 6. Footer
+    qr_size = 0.8 * inch
+    qr_buf = io.BytesIO()
+    qrcode.make(jotform_url, border=1).save(qr_buf)
+    qr_buf.seek(0)
+    c.drawImage(ImageReader(qr_buf), left + width - qr_size, 26,
+                width=qr_size, height=qr_size)
+    c.setFillColor(TEXT_DARK)
+    c.setFont("Helvetica-Bold", _PS_MIN_PT)
+    c.drawString(left, 70, "Prepared by Stephen Zimmerman, CCA")
+    c.setFont("Helvetica", _PS_MIN_PT)
+    c.drawString(left, 50, _ps_fit_text(f"Request a report: {jotform_url}", "Helvetica",
+                                        _PS_MIN_PT, width - qr_size - 10))
+    c.setFillColor(_PS_GRAY)
+    c.drawString(left, 30,
+                 "Advisory estimate from satellite + LiDAR; confirm with a field walk.")
+
+    c.showPage()
+    c.save()
+    return buf.getvalue()
 
 
 # ===========================================================================

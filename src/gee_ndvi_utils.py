@@ -20,6 +20,8 @@ Streamlit secrets.toml format:
 """
 
 import json
+import logging
+import time
 import urllib.request
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional, Tuple
@@ -27,7 +29,11 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 import geopandas as gpd
 
-from src.qc_utils import qc_signals
+from src.cdl_utils import boundary_to_ee_geometry
+from src.field_messages import COVER_NDVI
+from src.qc_utils import VALID_NDVI_FLOOR, qc_signals
+
+_log = logging.getLogger(__name__)
 
 # GEE imports with graceful fallback
 _GEE_IMPORT_ERROR = None
@@ -42,6 +48,7 @@ except Exception as _e:
 S2_COLLECTION  = "COPERNICUS/S2_SR_HARMONIZED"
 GEE_SCOPE      = "https://www.googleapis.com/auth/earthengine"
 MAX_CLOUD_PCT  = 80
+FIELD_CLOUD_MAX = 0.30
 TARGET_SCALE_M = 10
 
 
@@ -133,8 +140,13 @@ def _get_collection(
     date_from: datetime,
     date_to: datetime,
     max_cloud_pct: int,
+    field_scl_filter: bool = False,
 ) -> "ee.ImageCollection":
-    """Build filtered Sentinel-2 collection with NDVI band."""
+    """Build filtered Sentinel-2 collection with NDVI band.
+
+    field_scl_filter drops scenes with >= 30% cloud/shadow over the field
+    (SCL has to be read before the bands are reduced to NDVI).
+    """
     collection = (
         ee.ImageCollection(S2_COLLECTION)
         .filterBounds(aoi)
@@ -143,10 +155,14 @@ def _get_collection(
             date_to.strftime("%Y-%m-%d"),
         )
         .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", max_cloud_pct))
-        .map(_add_ndvi)
-        .select("NDVI")
     )
-    return collection
+    if field_scl_filter:
+        collection = (
+            collection
+            .map(lambda img: _field_cloud_fraction(img, aoi))
+            .filter(ee.Filter.lt("field_cloud_fraction", FIELD_CLOUD_MAX))
+        )
+    return collection.map(_add_ndvi).select("NDVI")
 
 
 # ---------------------------------------------------------------------------
@@ -205,18 +221,8 @@ def fetch_ndvi_for_field(
 
     # Field-level SCL cloud/shadow filter — more accurate than scene-level for small Iowa fields
     # Re-select all bands before SCL tagging, then restore NDVI-only after filtering
-    collection_with_scl = (
-        ee.ImageCollection(S2_COLLECTION)
-        .filterBounds(aoi)
-        .filterDate(date_from.strftime("%Y-%m-%d"), date_to.strftime("%Y-%m-%d"))
-        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", cloud_pct))
-    )
-    collection_with_scl = (
-        collection_with_scl
-        .map(lambda img: _field_cloud_fraction(img, aoi))
-        .filter(ee.Filter.lt("field_cloud_fraction", 0.30))
-        .map(_add_ndvi)
-        .select("NDVI")
+    collection_with_scl = _get_collection(
+        aoi, date_from, date_to, cloud_pct, field_scl_filter=True
     )
     field_count = collection_with_scl.size().getInfo()
     if field_count == 0:
@@ -350,53 +356,115 @@ MAR_APR_START = (3, 15)
 MAR_APR_END   = (4, 21)
 
 
-def fetch_yoy_ndvi_rows(
-    boundary_gdf: gpd.GeoDataFrame,
-    start_year: int = 2023,
-    end_year: Optional[int] = None,
+def history_window(
+    year: int,
+    termination_date: Optional[date],
     window_start: Tuple[int, int] = MAR_APR_START,
     window_end: Tuple[int, int] = MAR_APR_END,
+) -> Tuple[datetime, datetime]:
+    """(from, to) for one history year; `to` is exclusive, as in filterDate.
+
+    With termination_date: the 20 days ending on its month/day, matching the
+    app's scoring window. Feb 29 maps to Feb 28 in non-leap years.
+    """
+    if termination_date is None:
+        return datetime(year, *window_start), datetime(year, *window_end)
+    try:
+        yr_to = datetime(year, termination_date.month, termination_date.day)
+    except ValueError:  # Feb 29 in a non-leap year
+        yr_to = datetime(year, 2, 28)
+    return yr_to - timedelta(days=20), yr_to
+
+
+def fetch_history_stats(
+    boundary_gdf: gpd.GeoDataFrame,
     termination_date: Optional[date] = None,
+    season_year: Optional[int] = None,
+    n_years: int = 4,
+    window_start: Tuple[int, int] = MAR_APR_START,
+    window_end: Tuple[int, int] = MAR_APR_END,
 ) -> list:
     """
-    Mean field NDVI for the early-season window (default March 15 - April 20,
-    see MAR_APR_START/MAR_APR_END) of each year from start_year through
-    end_year (default: current year).
+    Field NDVI statistics for season_year and the n_years - 1 years before it,
+    reduced server-side with a single getInfo() call (no raster downloads).
 
-    When termination_date is given, the window instead follows it: the same
-    20 days ending on that month/day (termination - 20 through termination,
-    matching the app's scoring window) in every year. window_start/window_end
-    are ignored in that case. Feb 29 maps to Feb 28 in non-leap years.
+    season_year defaults to the termination date's year (else current year).
 
-    One GEE fetch per year; a year whose
-    fetch fails or returns no valid pixels is skipped, matching the original
-    inline app behavior.
-
-    No Streamlit calls and no side effects — shared by the app's YoY chart
-    and the producer report. GEE auth must already be initialized.
-
-    Returns [{"Year": 2023, "Mean NDVI": 0.300}, ...].
+    Returns, oldest first:
+        [{"year": 2026, "mean_ndvi": 0.323, "pct_above_020": 100.0, "scenes": 9}, ...]
+    A year with no clear scene has mean_ndvi=None and pct_above_020=None.
+    Both statistics cover boundary pixels with NDVI > 0.05.
+    GEE auth must already be initialized.
     """
-    if end_year is None:
-        end_year = datetime.now().year
-    rows = []
-    for yr in range(start_year, end_year + 1):
-        try:
-            if termination_date is not None:
-                try:
-                    yr_to = datetime(yr, termination_date.month, termination_date.day)
-                except ValueError:  # Feb 29 in a non-leap year
-                    yr_to = datetime(yr, 2, 28)
-                yr_from = yr_to - timedelta(days=20)
-            else:
-                yr_from = datetime(yr, *window_start)
-                yr_to   = datetime(yr, *window_end)
-            arr, _, _, _ = fetch_ndvi_for_field(
-                boundary_gdf, date_from=yr_from, date_to=yr_to,
+    if not GEE_AVAILABLE:
+        raise RuntimeError(f"GEE not available: {_GEE_IMPORT_ERROR}")
+    if season_year is None:
+        season_year = termination_date.year if termination_date else datetime.now().year
+
+    started = time.perf_counter()
+    boundary_ll = boundary_gdf.to_crs("EPSG:4326")
+    # Same rectangle the main fetch uses for scene selection and cloud filtering
+    aoi = ee.Geometry.Rectangle([float(v) for v in boundary_ll.total_bounds])
+    field = boundary_to_ee_geometry(boundary_gdf)
+
+    queries = []
+    for year in range(season_year - n_years + 1, season_year + 1):
+        date_from, date_to = history_window(year, termination_date, window_start, window_end)
+        # Same widening rule as the main fetch: 80% scene cloud, else 100%
+        scene_pool = _get_collection(aoi, date_from, date_to, MAX_CLOUD_PCT)
+        cloud_pct = ee.Number(ee.Algorithms.If(scene_pool.size().gt(0), MAX_CLOUD_PCT, 100))
+        collection = _get_collection(aoi, date_from, date_to, cloud_pct, field_scl_filter=True)
+        scenes = collection.size()
+
+        ndvi = collection.median()
+        # Evaluated only when scenes > 0 (an empty median has no bands)
+        valid = ndvi.updateMask(ndvi.gt(VALID_NDVI_FLOOR))
+        stats = (
+            valid.rename("mean_ndvi")
+            .addBands(valid.gt(COVER_NDVI).rename("frac_above"))
+            .reduceRegion(
+                reducer=ee.Reducer.mean().unweighted(),
+                geometry=field,
+                crs="EPSG:4326",
+                scale=TARGET_SCALE_M,
+                maxPixels=1e8,
             )
-            valid = arr[~np.isnan(arr)]
-            if valid.size > 0:
-                rows.append({"Year": yr, "Mean NDVI": round(float(valid.mean()), 3)})
-        except Exception:
-            pass
+        )
+        queries.append(ee.Dictionary({
+            "year":   year,
+            "scenes": scenes,
+            "stats":  ee.Algorithms.If(scenes.gt(0), stats, ee.Dictionary({})),
+        }))
+
+    rows = []
+    for item in ee.List(queries).getInfo():
+        stats = item.get("stats") or {}
+        mean = stats.get("mean_ndvi")
+        frac = stats.get("frac_above")
+        rows.append({
+            "year":          int(item["year"]),
+            "mean_ndvi":     round(mean, 3) if mean is not None else None,
+            "pct_above_020": round(frac * 100, 1) if frac is not None else None,
+            "scenes":        int(item["scenes"]),
+        })
+    _log.info("fetch_history_stats: %d years in %.1f s", n_years, time.perf_counter() - started)
     return rows
+
+
+def yoy_rows_from_history(history_rows: list) -> list:
+    """[{"Year": 2023, "Mean NDVI": 0.300}, ...] — years with no imagery dropped."""
+    return [
+        {"Year": r["year"], "Mean NDVI": r["mean_ndvi"]}
+        for r in history_rows if r["mean_ndvi"] is not None
+    ]
+
+
+def fetch_yoy_ndvi_rows(
+    boundary_gdf: gpd.GeoDataFrame,
+    termination_date: Optional[date] = None,
+    season_year: Optional[int] = None,
+) -> list:
+    """Mean-NDVI-only view of fetch_history_stats() for the CCA/producer reports."""
+    return yoy_rows_from_history(
+        fetch_history_stats(boundary_gdf, termination_date, season_year)
+    )

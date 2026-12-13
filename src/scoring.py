@@ -36,6 +36,7 @@ from pathlib import Path
 import logging
 import numpy as np
 
+from src.field_messages import field_message, pct_above_020, weighted_reduction_pct
 from src.qc_utils import ZONE_LABELS
 
 _log = logging.getLogger(__name__)
@@ -604,6 +605,7 @@ def score_erosion_concern(
     soil_summary: Optional[dict] = None,
     zone_geometries: Optional[dict] = None,
     mupolygons: Optional[list] = None,
+    acres_per_pixel: float = (10.0 ** 2) / 4046.86,
 ) -> Dict[str, Any]:
     """
     Score field-level erosion concern using RUSLE C x LS proxy.
@@ -651,7 +653,8 @@ def score_erosion_concern(
         soil_attrs           : dict of ksat_r / hydgrp / drainage_fraction from
                                soil_summary (None on fallback)
         low_cover / steep_slope / ndvi_threshold / slope_threshold : legacy
-        recommendation       : plain-English advisory text
+        recommendation       : advisory text from field_messages.field_message()
+                               ("" when no pixel arrays are given)
     """
     ndvi_mean  = ndvi_stats["mean"]
     slope_mean = slope_stats["mean"]
@@ -734,29 +737,6 @@ def score_erosion_concern(
 
     score_int = {"Low": 1, "Moderate": 2, "High": 3, "Critical": 4}.get(concern, 2)
 
-    recommendations = {
-        "Critical": (
-            "Satellite imagery indicates low cover crop establishment "
-            "on high-risk slope units. Stand density appears below effective "
-            "erosion protection thresholds for this terrain based on NDVI analysis."
-        ),
-        "High": (
-            "Cover crop establishment is marginal on identified slope areas. "
-            "Erosion protection is likely insufficient on steeper terrain units "
-            "based on NDVI analysis."
-        ),
-        "Moderate": (
-            "Cover crop stand is variable across slope positions based "
-            "on NDVI analysis. Erosion risk increases on steeper units during "
-            "spring rainfall events."
-        ),
-        "Low": (
-            "Cover crop establishment is adequate for current slope conditions. "
-            "Canopy development appears sufficient to reduce erosion risk based on "
-            "NDVI analysis."
-        ),
-    }
-
     zone_counts_out: Dict[int, int] = {}
     if zone_array_out is not None:
         valid_mask = ~np.isnan(ndvi_array)
@@ -781,6 +761,17 @@ def score_erosion_concern(
             mupolygons=mupolygons,
         )
 
+    recommendation = ""
+    if zone_counts_out:
+        hc_ac = (zone_counts_out[3] + zone_counts_out[4]) * acres_per_pixel
+        recommendation = field_message(
+            concern,
+            pct_above_020(ndvi_array),
+            hc_ac,
+            hc_ac + zone_counts_out[2] * acres_per_pixel,
+            weighted_reduction_pct(zone_erosion_out),
+        )
+
     return {
         "concern_level":        concern,
         "score":                score_int,
@@ -802,5 +793,5 @@ def score_erosion_concern(
         "steep_slope":          slope_mean > slope_threshold,
         "ndvi_threshold":       ndvi_threshold,
         "slope_threshold":      slope_threshold,
-        "recommendation":       recommendations.get(concern, ""),
+        "recommendation":       recommendation,
     }

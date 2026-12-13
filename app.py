@@ -34,14 +34,45 @@ from src.visualization import build_map_with_rasters, build_zone_risk_chart, bui
 from src.report_generator import (
     generate_field_report,
     generate_producer_report,
+    generate_producer_summary,
     generate_45z_verification_report,
 )
+from src.field_messages import cover_status_line, is_good_cover, pct_above_020
 from src.qc_utils import qc_signals
-from src.cdl_utils import get_cdl_rotation_rows, confident_previous_crop
+from src.cdl_utils import (
+    boundary_to_ee_geometry,
+    confident_previous_crop,
+    get_cdl_classification,
+    get_cdl_rotation_rows,
+)
 from src.export_utils import export_risk_zones_shp
 from src.iowa_dem_utils import get_dem_with_fallback
 
 _log = logging.getLogger(__name__)
+
+# 45Z Verification Report button. The generator and its helpers stay in the code.
+SHOW_45Z_REPORT = False
+
+# Printed (and QR-coded) on the Producer Summary. Override with a top-level
+# JOTFORM_URL entry in .streamlit/secrets.toml.
+JOTFORM_URL = "https://form.jotform.com/REPLACE_ME"
+
+
+def _jotform_url() -> str:
+    try:
+        return st.secrets.get("JOTFORM_URL", JOTFORM_URL)
+    except Exception:  # no secrets file
+        return JOTFORM_URL
+
+
+def _history_cached(boundary_gdf, termination_date) -> list:
+    """fetch_history_stats(), cached for the loaded boundary and date. Shared by
+    the sidebar chart, the Producer Report and the Producer Summary."""
+    key = str([round(v, 6) for v in boundary_gdf.total_bounds]) + f"|{termination_date}"
+    if st.session_state.get("history_key") != key:
+        st.session_state.history_rows = fetch_history_stats(boundary_gdf, termination_date)
+        st.session_state.history_key = key
+    return st.session_state.history_rows
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -59,7 +90,8 @@ try:
         init_gee_from_streamlit_secrets,
         fetch_ndvi_for_field as gee_fetch_ndvi,
         fetch_ndvi_streamlit,
-        fetch_yoy_ndvi_rows,
+        fetch_history_stats,
+        yoy_rows_from_history,
     )
     SENTINEL_AVAILABLE = True
 except Exception as _sentinel_exc:
@@ -262,7 +294,7 @@ with st.sidebar:
             st.warning("Enter a valid Start/End as MM-DD to preview the NDVI window.")
 
         # Year-over-year comparison
-        yoy_compare = st.checkbox("📈 Year-over-year comparison (2023–present)")
+        yoy_compare = st.checkbox("📈 Four-year history")
 
     elif ndvi_mode == "Upload GeoTIFF":
         st.session_state.ndvi_source = "upload"
@@ -387,24 +419,24 @@ if ndvi_mode == "Auto (Sentinel-2 API)":
             st.session_state.ndvi_date_from = date_from.strftime("%b %d, %Y")
             st.session_state.ndvi_date_to   = date_to.strftime("%b %d, %Y")
 
-            # Year-over-year comparison chart
+            # Four-year history chart. Its own try: a failure here must not
+            # stop the rest of the analysis.
             if yoy_compare:
-                with st.spinner("Pulling year-over-year NDVI via GEE (30-60s)..."):
-                    yoy_rows = fetch_yoy_ndvi_rows(field_boundary, termination_date=termination_date)
-                    # Cache for the producer report so generating it doesn't
-                    # re-run the per-year GEE fetches. Keyed to the boundary
-                    # so a newly loaded field never reuses a stale cache.
-                    st.session_state.yoy_ndvi_rows = yoy_rows or None
-                    st.session_state.yoy_ndvi_bkey = str(
-                        [round(v, 6) for v in field_boundary.total_bounds]
-                    ) + f"|{termination_date}"
+                try:
+                    with st.spinner("Pulling four-year history via GEE..."):
+                        yoy_rows = yoy_rows_from_history(
+                            _history_cached(field_boundary, termination_date))
                     if yoy_rows:
                         _yoy_lbl = (f"{termination_date - timedelta(days=20):%b %d} – "
                                     f"{termination_date:%b %d}"
                                     if termination_date else "Mar 15–Apr 20")
                         fig_yoy = build_yoy_ndvi_figure(yoy_rows, window_label=_yoy_lbl)
-                        st.subheader("📈 Year-over-Year NDVI Trend")
+                        st.subheader("📈 Four-Year NDVI History")
                         st.plotly_chart(fig_yoy, width='stretch')
+                    else:
+                        st.info("No clear imagery in this window for any of the four years.")
+                except Exception as exc:
+                    st.warning(f"Four-year history unavailable: {exc}")
 
         except Exception as exc:
             st.error(f"GEE NDVI fetch failed: {exc}. Switch to 'Upload GeoTIFF' or check GEE credentials.")
@@ -754,6 +786,33 @@ except Exception as _zwire_exc:
     mupolygons      = None
     _zone_acre_crs  = None
 
+# Compute total valid field acres — pixel area derived from raster transform and CRS
+_valid_px_count = int(np.sum(~np.isnan(ndvi_array)))
+_px_w = abs(ndvi_transform.a)
+_px_h = abs(ndvi_transform.e)
+if _px_w < 1.0:  # degree units — convert to metres at field centroid latitude
+    # Centroid computed in a projected CRS (UTM) then converted back to lon/lat,
+    # avoiding the "geographic CRS centroid likely incorrect" warning.
+    _bnd_ll = field_boundary.to_crs("EPSG:4326")
+    _centroid_ll = (
+        _bnd_ll.to_crs(_bnd_ll.estimate_utm_crs())
+        .geometry.centroid.to_crs("EPSG:4326").iloc[0]
+    )
+    _lat_rad = np.radians(_centroid_ll.y)
+    _pixel_area_m2 = (
+        (_px_w * 111_320.0 * np.cos(_lat_rad)) *
+        (_px_h * 110_574.0)
+    )
+else:  # projected units already in metres
+    _pixel_area_m2 = _px_w * _px_h
+_acres_per_pixel = _pixel_area_m2 / 4046.86
+# Ground width / height of one pixel, so summary maps are not stretched
+_pixel_aspect = (
+    (_px_w * 111_320.0 * np.cos(_lat_rad)) / (_px_h * 110_574.0)
+    if abs(ndvi_transform.a) < 1.0 else _px_w / _px_h
+)
+_total_valid_acres = _valid_px_count * _acres_per_pixel
+
 risk_result = score_erosion_concern(
     ndvi_stats=ndvi_stats,
     slope_stats=slope_stats,
@@ -768,6 +827,7 @@ risk_result = score_erosion_concern(
     soil_summary=soil_summary,
     zone_geometries=zone_geometries,
     mupolygons=mupolygons,
+    acres_per_pixel=_acres_per_pixel,
 )
 
 _zone_erosion_summary   = risk_result.get("zone_erosion_summary", [])
@@ -1119,28 +1179,6 @@ zone_summary_display["Zone"] = (
     .fillna(zone_summary_display["Zone"])
 )
 
-# Compute total valid field acres — pixel area derived from raster transform and CRS
-_valid_px_count = int(np.sum(~np.isnan(ndvi_array)))
-_px_w = abs(ndvi_transform.a)
-_px_h = abs(ndvi_transform.e)
-if _px_w < 1.0:  # degree units — convert to metres at field centroid latitude
-    # Centroid computed in a projected CRS (UTM) then converted back to lon/lat,
-    # avoiding the "geographic CRS centroid likely incorrect" warning.
-    _bnd_ll = field_boundary.to_crs("EPSG:4326")
-    _centroid_ll = (
-        _bnd_ll.to_crs(_bnd_ll.estimate_utm_crs())
-        .geometry.centroid.to_crs("EPSG:4326").iloc[0]
-    )
-    _lat_rad = np.radians(_centroid_ll.y)
-    _pixel_area_m2 = (
-        (_px_w * 111_320.0 * np.cos(_lat_rad)) *
-        (_px_h * 110_574.0)
-    )
-else:  # projected units already in metres
-    _pixel_area_m2 = _px_w * _px_h
-_acres_per_pixel = _pixel_area_m2 / 4046.86
-_total_valid_acres = _valid_px_count * _acres_per_pixel
-
 # Add Acres column from percent × total acres
 if "% of Field" in zone_summary_display.columns:
     _pct_col = "% of Field"
@@ -1321,7 +1359,7 @@ _biomass_low   = max(0, round(_biomass_lbac * 0.6 / 50) * 50)
 _biomass_high  = round(_biomass_lbac * 1.4 / 50) * 50
 _valid_px      = ndvi_array[
         (ndvi_array > 0.05) & ~np.isnan(ndvi_array)]
-_pct_above_020 = (np.sum(_valid_px > 0.20) / _valid_px.size * 100) if _valid_px.size > 0 else 0.0
+_pct_above_020 = pct_above_020(ndvi_array)
 _valid_pct     = (_valid_px.size / _valid_px_count * 100) if _valid_px_count > 0 else 0.0
 
 _valid_warning = None
@@ -1344,9 +1382,8 @@ _cover_status = (
     f"⚠️ NDVI {_ndvi_mean:.3f} — inadequate cover"
 )
 _ground_cover_status = (
-    "✅ Estimated adequate cover zones based on NDVI threshold — field verification recommended"
-    if _pct_above_020 > 50 else
-    "⚠️ Estimated adequate cover zones below 50% of field — field verification recommended"
+    ("✅ " if is_good_cover(_pct_above_020) else "⚠️ ")
+    + cover_status_line(_pct_above_020)
 )
 
 _eqip_rows = {
@@ -1474,6 +1511,9 @@ _cdl_rotation = (
     if st.session_state.get("cdl_rotation_bkey") == _cdl_bkey else None
 )
 _cdl_prev = confident_previous_crop(_cdl_rotation or [])
+if (_cdl_prev and termination_date and termination_date.month >= 8
+        and _cdl_prev["year"] != termination_date.year):
+    _cdl_prev = None  # that was the summer before the one this cover followed
 col_a, col_b, col_c = st.columns(3)
 with col_a:
     _default_field_name = Path(boundary_file.name).stem if boundary_file else "North Field"
@@ -1537,7 +1577,10 @@ _pdf_kwargs = dict(
     scene_count=st.session_state.ndvi_scene_count,
 )
 
-col_cca, col_prod, col_45z = st.columns(3)
+if SHOW_45Z_REPORT:
+    col_cca, col_prod, col_sum, col_45z = st.columns(4)
+else:
+    col_cca, col_prod, col_sum = st.columns(3)
 
 with col_cca:
     st.caption("Full documentation with EQIP checklist and CCA signature block.")
@@ -1565,30 +1608,21 @@ with col_prod:
                 # shared function. Failures (e.g. GEE not configured in upload
                 # mode) just omit the chart section. CDL rotation rows were
                 # already fetched per-boundary above (Previous-crop prefill).
-                _bkey = str([round(v, 6) for v in field_boundary.total_bounds]) + f"|{termination_date}"
-                _yoy_rows = (
-                    st.session_state.get("yoy_ndvi_rows")
-                    if st.session_state.get("yoy_ndvi_bkey") == _bkey else None
-                )
+                _yoy_rows = None
                 _yoy_note = None
-                if not _yoy_rows and SENTINEL_AVAILABLE:
+                if SENTINEL_AVAILABLE:
                     try:
-                        _yoy_rows = fetch_yoy_ndvi_rows(field_boundary, termination_date=termination_date)
-                        st.session_state.yoy_ndvi_rows = _yoy_rows or None
-                        st.session_state.yoy_ndvi_bkey = _bkey
-                    except Exception as _yoy_exc:
-                        _yoy_rows = None
-                        _yoy_note = f"Year-over-year comparison unavailable: {_yoy_exc}"
-                if SENTINEL_AVAILABLE and _yoy_note is None:
-                    if not _yoy_rows:
-                        _yoy_note = ("Year-over-year comparison unavailable: no usable "
-                                     "cloud-free Sentinel-2 scenes in this window for any year.")
-                    else:
-                        _missing = sorted(set(range(2023, datetime.now().year + 1))
-                                          - {r["Year"] for r in _yoy_rows})
-                        if _missing:
+                        _history = _history_cached(field_boundary, termination_date)
+                        _yoy_rows = yoy_rows_from_history(_history)
+                        _missing = [r["year"] for r in _history if r["mean_ndvi"] is None]
+                        if not _yoy_rows:
+                            _yoy_note = ("Year-over-year comparison unavailable: no usable "
+                                         "cloud-free Sentinel-2 scenes in this window for any year.")
+                        elif _missing:
                             _yoy_note = ("No usable cloud-free scenes in this window for: "
                                          + ", ".join(str(y) for y in _missing) + ".")
+                    except Exception as _yoy_exc:
+                        _yoy_note = f"Year-over-year comparison unavailable: {_yoy_exc}"
                 if termination_date:
                     _yoy_label = (f"{termination_date - timedelta(days=20):%b %d} – "
                                   f"{termination_date:%b %d}")
@@ -1607,37 +1641,80 @@ with col_prod:
             except Exception as pdf_exc:
                 st.error(f"PDF generation failed: {pdf_exc}")
 
-with col_45z:
-    st.caption(
-        "Verifier-facing 45Z package (§ 2100.052(c)) with fillable producer "
-        "§ 2100.052(b) records."
-    )
-    if st.button("✅ 45Z Verification Report", use_container_width=True):
-        with st.spinner("Generating 45Z verification package..."):
+with col_sum:
+    st.caption("One-page fall summary for the producer.")
+    if st.button("🌾 Producer Summary", use_container_width=True,
+                 disabled=termination_date is None):
+        with st.spinner("Generating producer summary..."):
             try:
-                # Producer § 2100.052(b) fields are fillable in the PDF itself
-                # (decision: not Streamlit inputs) — pass an empty dict here.
-                # scene_count is already in _pdf_kwargs (shared across reports).
-                pdf_bytes = generate_45z_verification_report(
+                _season_year = termination_date.year
+                _history, _cdl_rows = None, list(_cdl_rotation or [])
+                if SENTINEL_AVAILABLE:
+                    try:
+                        init_gee_from_streamlit_secrets()
+                        _history = _history_cached(field_boundary, termination_date)
+                        _have = {r["year"] for r in _cdl_rows}
+                        _need = [y for y in range(_season_year - 3, _season_year)
+                                 if y not in _have]
+                        if _need:
+                            _geom = boundary_to_ee_geometry(field_boundary)
+                            _cdl_rows += [get_cdl_classification(_geom, y) for y in _need]
+                    except Exception as _hist_exc:
+                        st.warning(f"Four-year history unavailable: {_hist_exc}")
+                pdf_bytes = generate_producer_summary(
                     **_pdf_kwargs,
-                    producer_inputs={},
+                    history_rows=_history,
+                    season_year=_season_year,
+                    jotform_url=_jotform_url(),
+                    cdl_rotation=_cdl_rows,
                     ndvi_scene_from=st.session_state.ndvi_scene_earliest,
                     ndvi_scene_to=st.session_state.ndvi_scene_latest,
-                    valid_pixel_fraction=_valid_pct,
-                )
-                _rid = (
-                    f"{(pdf_farm_name or 'Farm').replace(' ','_')}-"
-                    f"{(pdf_field_name or 'Field').replace(' ','_')}"
+                    pixel_aspect=float(_pixel_aspect),
                 )
                 st.download_button(
-                    label="⬇️ Download 45Z Verification PDF",
+                    label="⬇️ Download Producer Summary PDF",
                     data=pdf_bytes,
-                    file_name=f"CoverMap_45Z_{_rid}.pdf",
+                    file_name=f"CoverMap_Summary_{(pdf_field_name or 'Field').replace(' ','_')}.pdf",
                     mime="application/pdf",
                     use_container_width=True,
                 )
             except Exception as pdf_exc:
                 st.error(f"PDF generation failed: {pdf_exc}")
+    if termination_date is None:
+        st.caption("Enter a cover crop termination date in the sidebar first.")
+
+if SHOW_45Z_REPORT:
+    with col_45z:
+        st.caption(
+            "Verifier-facing 45Z package (§ 2100.052(c)) with fillable producer "
+            "§ 2100.052(b) records."
+        )
+        if st.button("✅ 45Z Verification Report", use_container_width=True):
+            with st.spinner("Generating 45Z verification package..."):
+                try:
+                    # Producer § 2100.052(b) fields are fillable in the PDF itself
+                    # (decision: not Streamlit inputs) — pass an empty dict here.
+                    # scene_count is already in _pdf_kwargs (shared across reports).
+                    pdf_bytes = generate_45z_verification_report(
+                        **_pdf_kwargs,
+                        producer_inputs={},
+                        ndvi_scene_from=st.session_state.ndvi_scene_earliest,
+                        ndvi_scene_to=st.session_state.ndvi_scene_latest,
+                        valid_pixel_fraction=_valid_pct,
+                    )
+                    _rid = (
+                        f"{(pdf_farm_name or 'Farm').replace(' ','_')}-"
+                        f"{(pdf_field_name or 'Field').replace(' ','_')}"
+                    )
+                    st.download_button(
+                        label="⬇️ Download 45Z Verification PDF",
+                        data=pdf_bytes,
+                        file_name=f"CoverMap_45Z_{_rid}.pdf",
+                        mime="application/pdf",
+                        use_container_width=True,
+                    )
+                except Exception as pdf_exc:
+                    st.error(f"PDF generation failed: {pdf_exc}")
 
 st.markdown("**GIS Export**")
 _shp_zip = None
