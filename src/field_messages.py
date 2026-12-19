@@ -34,6 +34,13 @@ def season_for(termination_date) -> Tuple[str, int]:
     return ("Fall" if termination_date.month >= 8 else "Spring"), termination_date.year
 
 
+def flight_days_label(flight_dates) -> str:
+    """"3 clear flights: Nov 9, Nov 14, Nov 19, 2026" from sorted dates."""
+    n = len(flight_dates)
+    days = ", ".join(f"{d:%b} {d.day}" for d in flight_dates)
+    return f"{n} clear flight{'s' if n != 1 else ''}: {days}, {flight_dates[-1].year}"
+
+
 def cover_tier(pct_above: float) -> Tuple[str, str]:
     """(tier, label) for the percent of field with NDVI > 0.20."""
     if pct_above > 75:

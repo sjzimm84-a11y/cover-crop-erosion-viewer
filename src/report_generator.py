@@ -422,6 +422,7 @@ def generate_field_report(
     r_factor_note: Optional[str] = None,
     acres_per_pixel: float = (10.0 ** 2) / 4046.86,
     scene_count: Optional[int] = None,
+    flight_count: Optional[int] = None,
 ) -> bytes:
     """
     Generate single-page PDF field summary report.
@@ -771,7 +772,7 @@ def generate_field_report(
     # --- Amber disclaimer ---
     _img_date_label = ndvi_scene_date or ndvi_date_to or "unknown"
     disclaimer_text = (
-        f"NDVI imagery dated {_img_date_label}. Field conditions may have changed since "
+        f"NDVI imagery: {_img_date_label}. Field conditions may have changed since "
         f"image capture. This report documents satellite-observed conditions only."
     )
     disclaimer_style = ParagraphStyle(
@@ -881,7 +882,7 @@ def generate_field_report(
 
     # QC signals (Signal 1 valid-pixel tier) via the shared helper so this
     # field-metrics table matches the app top box and the 45Z report exactly.
-    _qc_cca = qc_signals(ndvi_array, scene_count=scene_count,
+    _qc_cca = qc_signals(ndvi_array, scene_count=scene_count, flight_count=flight_count,
                          mean_ndvi=ndvi_stats.get("mean", 0.0))
 
     metrics = [
@@ -1301,6 +1302,7 @@ def generate_producer_report(
     r_factor_note: Optional[str] = None,
     acres_per_pixel: float = (10.0 ** 2) / 4046.86,
     scene_count: Optional[int] = None,
+    flight_count: Optional[int] = None,
     yoy_rows: Optional[List[Dict[str, Any]]] = None,
     cdl_rotation: Optional[List[Dict[str, Any]]] = None,
     yoy_window_label: Optional[str] = None,
@@ -1787,7 +1789,7 @@ def generate_producer_report(
     # Imagery-currency disclaimer (existing amber callout).
     _img_date_label = ndvi_scene_date or ndvi_date_to or "unknown"
     disclaimer_text = (
-        f"NDVI imagery dated {_img_date_label}. Field conditions may have changed since "
+        f"NDVI imagery: {_img_date_label}. Field conditions may have changed since "
         f"image capture. This report documents satellite-observed conditions only."
     )
     disclaimer_style = ParagraphStyle(
@@ -1907,7 +1909,7 @@ def generate_producer_report(
     _c_display = f"{_c_adj:.3f} ({_c_pct}% reduction vs. baseline)"
     _c_label   = "C-Factor (exp. model)"
 
-    _qc_prod = qc_signals(ndvi_array, scene_count=scene_count,
+    _qc_prod = qc_signals(ndvi_array, scene_count=scene_count, flight_count=flight_count,
                           mean_ndvi=ndvi_stats.get("mean", 0.0))
 
     metrics = [
@@ -2149,13 +2151,12 @@ def generate_producer_summary(
     jotform_url: str = "https://form.jotform.com/REPLACE_ME",
     acres_per_pixel: float = (10.0 ** 2) / 4046.86,
     previous_crop: Optional[str] = None,
-    scene_count: Optional[int] = None,
     ndvi_scene_from=None,
     ndvi_scene_to=None,
     cdl_rotation: Optional[List[Dict[str, Any]]] = None,
     pixel_aspect: float = 1.0,
     termination: Optional[date] = None,
-    scene_dates: Optional[int] = None,
+    flight_count: Optional[int] = None,
     **_unused,
 ) -> bytes:
     """
@@ -2165,7 +2166,7 @@ def generate_producer_summary(
     history_rows: gee_ndvi_utils.fetch_history_stats() output.
     ndvi_scene_from/to: datetime or "Nov 01, 2026" strings.
     termination: termination date; sets Spring/Fall (else Fall) and the
-    dates line. scene_dates: number of distinct image dates.
+    dates line. flight_count: number of satellite flight days.
     pixel_aspect: ground width / height of one raster pixel, so maps of
     lat/lon rasters are not stretched.
     """
@@ -2236,10 +2237,8 @@ def generate_producer_summary(
         line2 = None
 
     status = cover_status_line(pct_cover)
-    if scene_count:
-        status += f" · {scene_count} clear image{'s' if scene_count != 1 else ''}"
-        if scene_dates:
-            status += f" from {scene_dates} date{'s' if scene_dates != 1 else ''}"
+    if flight_count:
+        status += f" · {flight_count} clear flight{'s' if flight_count != 1 else ''}"
         if ndvi_scene_from and ndvi_scene_to:
             first, last = _ps_short_date(ndvi_scene_from), _ps_short_date(ndvi_scene_to)
             status += f", {first}" if first == last else f", {first}–{last}"

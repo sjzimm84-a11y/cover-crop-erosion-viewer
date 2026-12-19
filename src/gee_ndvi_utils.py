@@ -30,7 +30,7 @@ import numpy as np
 import geopandas as gpd
 
 from src.cdl_utils import boundary_to_ee_geometry
-from src.field_messages import COVER_NDVI
+from src.field_messages import COVER_NDVI, flight_days_label
 from src.qc_utils import VALID_NDVI_FLOOR, qc_signals
 
 _log = logging.getLogger(__name__)
@@ -183,7 +183,8 @@ def fetch_ndvi_for_field(
     -------
     (ndvi_array, affine_transform, profile_dict, scene_meta)
     ndvi_array: float32, NaN where no data, values in [-1, 1]
-    scene_meta: {"count": int, "earliest_date": datetime|None, "latest_date": datetime|None}
+    scene_meta: {"count": int, "earliest_date": datetime|None,
+                 "latest_date": datetime|None, "flight_dates": [date, ...]}
     """
     if not GEE_AVAILABLE:
         raise RuntimeError(f"GEE not available: {_GEE_IMPORT_ERROR}")
@@ -236,7 +237,7 @@ def fetch_ndvi_for_field(
 
     # Extract actual scene acquisition dates from the collection
     scene_meta: Dict[str, Any] = {"count": count, "earliest_date": None,
-                                  "latest_date": None, "n_dates": None}
+                                  "latest_date": None, "flight_dates": []}
     try:
         timestamps_ms = (
             collection
@@ -248,7 +249,7 @@ def fetch_ndvi_for_field(
             scene_meta["earliest_date"] = datetime.utcfromtimestamp(timestamps_ms[0]  / 1000)
             scene_meta["latest_date"]   = datetime.utcfromtimestamp(timestamps_ms[-1] / 1000)
             # Several tiles from one satellite pass share a date
-            scene_meta["n_dates"] = len({
+            scene_meta["flight_dates"] = sorted({
                 datetime.utcfromtimestamp(t / 1000).date() for t in timestamps_ms
             })
     except Exception:
@@ -315,7 +316,8 @@ def fetch_ndvi_streamlit(
     """
     GEE NDVI fetch for Streamlit. Initializes auth from secrets.
     Returns (array, transform, profile, status_message, scene_meta, warning_message|None).
-    scene_meta keys: count, earliest_date (datetime|None), latest_date (datetime|None)
+    scene_meta: see fetch_ndvi_for_field. The message's NDVI figures cover only
+    pixels inside the boundary; the returned array is still the full rectangle.
     """
     init_gee_from_streamlit_secrets()
 
@@ -328,16 +330,21 @@ def fetch_ndvi_streamlit(
     # Signal 1 (valid pixel fraction, three-tier) via the shared QC helper so
     # this top box, the 45Z report, and the CCA/producer PDFs stay identical.
     # Denominator is non-NaN field pixels (qc_utils), matching the other surfaces.
-    _qc       = qc_signals(ndvi, scene_count=scene_meta.get("count", 0))
-    mean_ndvi = float(np.nanmean(ndvi))
+    from rasterio.features import geometry_mask
+    outside = geometry_mask(
+        [g.__geo_interface__ for g in boundary_gdf.to_crs(profile["crs"]).geometry],
+        transform=transform, invert=False, out_shape=ndvi.shape,
+    )
+    field_ndvi = np.where(outside, np.nan, ndvi)
+    _qc        = qc_signals(field_ndvi)
+    mean_ndvi  = float(np.nanmean(field_ndvi))
 
-    scene_count = scene_meta.get("count", 0)
-    d_from = date_from.strftime("%b %d, %Y") if date_from else "Jan 1"
-    d_to   = date_to.strftime("%b %d, %Y")   if date_to   else "Today"
+    flight_dates = scene_meta["flight_dates"]
+    flights = flight_days_label(flight_dates) if flight_dates else "flight days unavailable"
 
     message = (
         f"✅ Sentinel-2 NDVI via Google Earth Engine | "
-        f"{scene_count} scene(s) · {d_from} – {d_to} | "
+        f"{flights} | "
         f"{_qc['valid_text']} | "
         f"Mean NDVI: {mean_ndvi:.3f}"
     )

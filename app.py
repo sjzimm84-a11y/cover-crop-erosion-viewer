@@ -37,7 +37,7 @@ from src.report_generator import (
     generate_producer_summary,
     generate_45z_verification_report,
 )
-from src.field_messages import cover_status_line, is_good_cover, pct_above_020, season_for
+from src.field_messages import cover_status_line, flight_days_label, is_good_cover, pct_above_020, season_for
 from src.qc_utils import qc_signals
 from src.cdl_utils import (
     boundary_to_ee_geometry,
@@ -409,7 +409,7 @@ if ndvi_mode == "Auto (Sentinel-2 API)":
             latest_scene  = scene_meta.get("latest_date")
             earliest_scene = scene_meta.get("earliest_date")
             scene_count   = scene_meta.get("count", 0)
-            st.session_state.ndvi_scene_dates = scene_meta.get("n_dates")
+            st.session_state.ndvi_flight_dates = scene_meta["flight_dates"]
             if latest_scene:
                 st.session_state.ndvi_scene_latest  = latest_scene.strftime("%b %d, %Y")
                 st.session_state.ndvi_scene_earliest = (
@@ -629,6 +629,9 @@ if "ndvi_scene_earliest" not in st.session_state:
     st.session_state.ndvi_scene_earliest = None
 if "ndvi_scene_count" not in st.session_state:
     st.session_state.ndvi_scene_count = None
+if "ndvi_flight_dates" not in st.session_state:
+    st.session_state.ndvi_flight_dates = []
+_flight_count = len(st.session_state.ndvi_flight_dates) or None
 if "dem_source_label" not in st.session_state:
     st.session_state.dem_source_label = "Iowa 3-meter DEM"
 if "soil_series" not in st.session_state:
@@ -682,6 +685,7 @@ if ndvi_stats["mean"] < -0.05:
 _qc_top = qc_signals(
     ndvi_array,
     scene_count=st.session_state.get("ndvi_scene_count"),
+    flight_count=_flight_count,
     mean_ndvi=ndvi_stats["mean"],
 )
 if _qc_top["single_scene"]:
@@ -1108,16 +1112,13 @@ else:
 # Hoist image date string — used in Section 4 and PDF call
 _s_latest   = st.session_state.ndvi_scene_latest
 _s_earliest = st.session_state.ndvi_scene_earliest
-_s_count    = st.session_state.ndvi_scene_count
 if _s_latest:
-    if _s_count and _s_count > 1 and _s_earliest and _s_earliest != _s_latest:
+    if _flight_count and _flight_count > 1:
+        _image_date_str = f"{_flight_count} flights: {_s_earliest} – {_s_latest}"
+    elif _flight_count == 1:
         _image_date_str = (
-            f"{_s_count} scenes composited: {_s_earliest} – {_s_latest}"
-        )
-    elif _s_count and _s_count == 1:
-        _image_date_str = (
-            f"1 scene: {_s_latest} — "
-            f"⚠️ single scene, cloud risk elevated"
+            f"1 flight: {_s_latest} — "
+            f"single flight, cloud risk elevated"
         )
     else:
         _image_date_str = f"Image date: {_s_latest}"
@@ -1133,16 +1134,10 @@ st.markdown(
 )
 
 _latest = st.session_state.ndvi_scene_latest
-_count  = st.session_state.ndvi_scene_count
 if _latest:
-    if _count and _count > 1 and _s_earliest and _s_earliest != _latest:
-        _scene_label = (
-            f"Latest flight: {_latest} "
-            f"({_count} scenes composited: {_s_earliest} – {_latest})"
-        )
-    else:
-        _scene_label = f"Flight date: {_latest}"
-    st.caption(f"🛰️ Sentinel-2 image · {_scene_label} · via Google Earth Engine")
+    _flight_label = (flight_days_label(st.session_state.ndvi_flight_dates)
+                     if _flight_count else f"Flight date: {_latest}")
+    st.caption(f"🛰️ Sentinel-2 · {_flight_label} · via Google Earth Engine")
 elif st.session_state.ndvi_date_from and st.session_state.ndvi_date_to:
     st.caption(
         f"🛰️ NDVI collected: {st.session_state.ndvi_date_from} – "
@@ -1598,7 +1593,7 @@ with col_cca:
     if st.button("📋 CCA Report", use_container_width=True):
         with st.spinner("Generating CCA report..."):
             try:
-                pdf_bytes = generate_field_report(**_pdf_kwargs)
+                pdf_bytes = generate_field_report(**_pdf_kwargs, flight_count=_flight_count)
                 st.download_button(
                     label="⬇️ Download CCA Report PDF",
                     data=pdf_bytes,
@@ -1640,7 +1635,7 @@ with col_prod:
                 else:
                     _yoy_label = None
                 pdf_bytes = generate_producer_report(
-                    **_pdf_kwargs, yoy_rows=_yoy_rows, cdl_rotation=_cdl_rotation,
+                    **_pdf_kwargs, flight_count=_flight_count, yoy_rows=_yoy_rows, cdl_rotation=_cdl_rotation,
                     yoy_window_label=_yoy_label, yoy_note=_yoy_note)
                 st.download_button(
                     label="⬇️ Download Producer Report PDF",
@@ -1684,7 +1679,7 @@ with col_sum:
                     ndvi_scene_to=st.session_state.ndvi_scene_latest,
                     pixel_aspect=float(_pixel_aspect),
                     termination=termination_date,
-                    scene_dates=st.session_state.get("ndvi_scene_dates"),
+                    flight_count=_flight_count,
                 )
                 st.download_button(
                     label="⬇️ Download Producer Summary PDF",

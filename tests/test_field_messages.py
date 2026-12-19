@@ -8,6 +8,7 @@ from src.field_messages import (
     cover_status_line,
     cover_tier,
     field_message,
+    flight_days_label,
     pct_above_020,
     weighted_reduction_pct,
 )
@@ -103,3 +104,20 @@ def test_removed_phrases_stay_removed():
     for src in sources:
         for phrase in ("field verification recommended", "before termination"):
             assert phrase not in src.lower()
+
+
+def test_flight_days_label():
+    from datetime import date
+
+    days = [date(2026, 11, 9), date(2026, 11, 14), date(2026, 11, 19)]
+    assert flight_days_label(days) == "3 clear flights: Nov 9, Nov 14, Nov 19, 2026"
+    assert flight_days_label(days[:1]) == "1 clear flight: Nov 9, 2026"
+
+
+def test_single_flight_warning_counts_days_not_images():
+    from src.qc_utils import SINGLE_FLIGHT_TEXT, SINGLE_SCENE_TEXT, qc_signals
+
+    arr = np.full((2, 2), 0.3)
+    assert qc_signals(arr, scene_count=3, flight_count=1)["single_scene"] == SINGLE_FLIGHT_TEXT
+    assert qc_signals(arr, scene_count=9, flight_count=3)["single_scene"] is None
+    assert qc_signals(arr, scene_count=1)["single_scene"] == SINGLE_SCENE_TEXT

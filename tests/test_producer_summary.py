@@ -26,7 +26,7 @@ def _fixture(ndvi_level=0.32, **overrides):
         field_name="Patton Hills", county="Shelby County, IA",
         ndvi_array=ndvi, risk_result=risk, risk_zone_array=risk["zone_array"],
         season_year=2026, previous_crop="Soybeans", residue_system=NO_TILL_SOY,
-        scene_count=9, ndvi_scene_from="Nov 01, 2026", ndvi_scene_to="Nov 20, 2026",
+        flight_count=3, ndvi_scene_from="Nov 01, 2026", ndvi_scene_to="Nov 20, 2026",
         cdl_rotation=[{"year": 2025, "label": "Corn", "dominant_class": "Corn",
                        "dominant_pct": 98.0}],
         history_rows=[
@@ -144,14 +144,14 @@ def test_spring_summary_wording():
     from datetime import date
 
     pdf = generate_producer_summary(**_fixture(
-        termination=date(2026, 5, 1), scene_dates=1,
+        termination=date(2026, 5, 1), flight_count=1,
         ndvi_scene_from="Apr 18, 2026", ndvi_scene_to="Apr 18, 2026",
-        scene_count=3, previous_crop=None,
+        previous_crop=None,
     ))
     assert _page_count(pdf) == 1
     text = _page_text(pdf)
     assert b"Spring 2026" in text and b"Fall" not in text
     assert b"this spring" in text
     assert b"Terminated May" in text
-    assert b"3 clear images from 1 date" in text
+    assert b"1 clear flight, Apr" in text
     assert min(_drawn_font_sizes(pdf)) >= 14

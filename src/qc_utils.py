@@ -7,7 +7,8 @@ CCA/producer PDF reports. Display/QC only — no scoring, no pipeline plumbing.
 
 Signals (Tech Guide QC rules table):
   1. Valid pixel fraction, three-tier language (always shown).
-  2. Single-scene composite notice (scene_count == 1; conditional).
+  2. Single-flight notice (one flight day; conditional). Falls back to
+     scene_count == 1 when the flight days are unknown.
   3. Saturation warning (mean NDVI > 0.75; conditional).
   4. Negative mean NDVI (< -0.05) — hard-blocked upstream via st.stop() in
      app.py, so the user never reaches a report. Not surfaced here; the
@@ -43,6 +44,10 @@ TIER_RED_TEXT    = "Red — results flagged unreliable, widen date range"
 SINGLE_SCENE_TEXT = (
     "Single-scene composite — cloud contamination risk elevated; median "
     "compositing cannot filter cloud shadows from a single scene"
+)
+SINGLE_FLIGHT_TEXT = (
+    "Only one satellite flight was used — cloud contamination risk is elevated "
+    "because there is no second flight day to filter out cloud shadows"
 )
 SATURATION_TEXT = (
     "Saturation warning — likely mature cash crop not cover crop; verify "
@@ -80,6 +85,7 @@ def qc_signals(
     ndvi_array: np.ndarray,
     scene_count: Optional[int] = None,
     mean_ndvi: Optional[float] = None,
+    flight_count: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Compute the surfaced QC signals for one field's NDVI array.
 
@@ -96,6 +102,13 @@ def qc_signals(
     vpf = valid_pixel_fraction(ndvi_array)
     tier, phrase = valid_tier(vpf)
 
+    # One flight can yield several images where Sentinel-2 tiles overlap, so
+    # flight days decide whenever they are known.
+    if flight_count is not None:
+        single = SINGLE_FLIGHT_TEXT if flight_count == 1 else None
+    else:
+        single = SINGLE_SCENE_TEXT if scene_count == 1 else None
+
     if mean_ndvi is None:
         nonnan = ndvi_array[~np.isnan(ndvi_array)]
         mean_ndvi = float(np.mean(nonnan)) if nonnan.size else 0.0
@@ -107,6 +120,6 @@ def qc_signals(
         "valid_text": (
             f"{vpf:.0f}% valid pixels (NDVI > {VALID_NDVI_FLOOR:.2f}) — {phrase}"
         ),
-        "single_scene": SINGLE_SCENE_TEXT if scene_count == 1 else None,
+        "single_scene": single,
         "saturation":   SATURATION_TEXT if mean_ndvi > SATURATION_NDVI else None,
     }
