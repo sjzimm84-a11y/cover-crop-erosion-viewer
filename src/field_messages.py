@@ -26,6 +26,14 @@ def pct_above_020(ndvi_array: np.ndarray) -> float:
     return float(np.sum(valid > COVER_NDVI) / valid.size * 100)
 
 
+def season_for(termination_date) -> Tuple[str, int]:
+    """("Fall" | "Spring", year) of the cover crop evaluated at termination_date.
+
+    August to December is fall; January to July is spring of the same year.
+    """
+    return ("Fall" if termination_date.month >= 8 else "Spring"), termination_date.year
+
+
 def cover_tier(pct_above: float) -> Tuple[str, str]:
     """(tier, label) for the percent of field with NDVI > 0.20."""
     if pct_above > 75:

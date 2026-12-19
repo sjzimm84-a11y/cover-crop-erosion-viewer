@@ -16,7 +16,7 @@ Dependencies: reportlab (already in requirements via PDF skill)
 """
 
 import io
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from xml.sax.saxutils import escape
 from typing import Any, Dict, List, Optional
 
@@ -28,6 +28,7 @@ from matplotlib.colors import ListedColormap
 
 from src.field_messages import (
     COVER_NDVI,
+    season_for,
     cover_status_line,
     field_message,
     is_good_cover,
@@ -2075,13 +2076,22 @@ def _ps_paragraph(c, text, x, top, width, font="Helvetica", size=_PS_MIN_PT,
     return top - height
 
 
-def _ps_history_crop(year, season_year, previous_crop, cdl_rotation) -> str:
-    """Summer crop preceding the cover crop of fall `year`."""
-    if year == season_year:
-        # Only what the user entered; the residue dropdown is not a crop record
-        return (previous_crop or "").strip() or "—"
+def _ps_history_crop(year, season_year, previous_crop, cdl_rotation,
+                     season="Fall") -> str:
+    """Summer crop the cover crop of `season` `year` followed.
+
+    Fall Y followed the Y summer crop; Spring Y followed the Y-1 crop.
+    The current season uses the Previous crop box when filled. For the
+    current fall there is no CDL yet, so a blank box gives "—".
+    """
+    entered = (previous_crop or "").strip()
+    if year == season_year and entered:
+        return entered
+    crop_year = year if season == "Fall" else year - 1
+    if year == season_year and season == "Fall":
+        return "—"
     for row in cdl_rotation or []:
-        if row.get("year") == year and row.get("dominant_pct") is not None:
+        if row.get("year") == crop_year and row.get("dominant_pct") is not None:
             label = row.get("label", "")
             if label.startswith("Predominantly"):
                 return f"Mostly {row['dominant_class'].lower()}"
@@ -2144,6 +2154,8 @@ def generate_producer_summary(
     ndvi_scene_to=None,
     cdl_rotation: Optional[List[Dict[str, Any]]] = None,
     pixel_aspect: float = 1.0,
+    termination: Optional[date] = None,
+    scene_dates: Optional[int] = None,
     **_unused,
 ) -> bytes:
     """
@@ -2152,10 +2164,14 @@ def generate_producer_summary(
     Accepts the app's shared report kwargs (extras are ignored).
     history_rows: gee_ndvi_utils.fetch_history_stats() output.
     ndvi_scene_from/to: datetime or "Nov 01, 2026" strings.
+    termination: termination date; sets Spring/Fall (else Fall) and the
+    dates line. scene_dates: number of distinct image dates.
     pixel_aspect: ground width / height of one raster pixel, so maps of
     lat/lon rasters are not stretched.
     """
     # --- Values ---------------------------------------------------------
+    season = season_for(termination)[0] if termination else "Fall"
+    this_season = f"this {season.lower()}"
     valid = ~np.isnan(ndvi_array)
     acres = float(valid.sum()) * acres_per_pixel
     pct_cover = pct_cover_above_020(ndvi_array)
@@ -2192,28 +2208,38 @@ def generate_producer_summary(
     subtitle = [field_name]
     if county_name:
         subtitle.append(f"{county_name} County, Iowa")
-    subtitle += [f"{acres:.1f} ac", f"Fall {season_year}"]
+    subtitle += [f"{acres:.1f} ac", f"{season} {season_year}"]
     y = _ps_paragraph(c, escape(" · ".join(subtitle)), left, page_h - 57, width,
                       color=_PS_GRAY)
+    if termination:
+        # filterDate end is exclusive, so the last imagery day is the day before
+        img_from = termination - timedelta(days=20)
+        img_to = termination - timedelta(days=1)
+        y = _ps_paragraph(
+            c, escape(f"Terminated {termination:%B} {termination.day}, {termination.year}"
+                      f" · Imagery {_ps_short_date(img_from)} – {_ps_short_date(img_to)}"),
+            left, y - 2, width, color=_PS_GRAY)
 
     # 2. Headline box
     unit_acres = round(mhc_ac, 1)
     if reduction is not None and reduction >= 10:
         big = f"{reduction:.0f}%"
-        line1 = "estimated erosion reduction from this fall's cover crop"
+        line1 = f"estimated erosion reduction from {this_season}'s cover crop"
         line2 = f"{mhc_ac:.1f} of {acres:.1f} ac in moderate-or-higher erosion risk"
     elif unit_acres > 0:
         big = f"{unit_acres:.1f} ac"
-        line1 = "in moderate-or-higher erosion risk this fall"
+        line1 = f"in moderate-or-higher erosion risk {this_season}"
         line2 = None
     else:
         big = "Low"
-        line1 = "erosion risk this fall"
+        line1 = f"erosion risk {this_season}"
         line2 = None
 
     status = cover_status_line(pct_cover)
     if scene_count:
         status += f" · {scene_count} clear image{'s' if scene_count != 1 else ''}"
+        if scene_dates:
+            status += f" from {scene_dates} date{'s' if scene_dates != 1 else ''}"
         if ndvi_scene_from and ndvi_scene_to:
             first, last = _ps_short_date(ndvi_scene_from), _ps_short_date(ndvi_scene_to)
             status += f", {first}" if first == last else f", {first}–{last}"
@@ -2295,10 +2321,11 @@ def generate_producer_summary(
     for row in sorted(history_rows or [], key=lambda r: r["year"], reverse=True):
         c.setFillColor(TEXT_DARK)
         c.setFont("Helvetica-Bold", _PS_MIN_PT)
-        c.drawString(left, y, f"Fall {row['year']}")
+        c.drawString(left, y, f"{season} {row['year']}")
         c.setFont("Helvetica", _PS_MIN_PT)
-        crop = _ps_history_crop(row["year"], season_year, previous_crop, cdl_rotation)
-        c.drawString(left + 74, y, _ps_fit_text(crop, "Helvetica", _PS_MIN_PT, 116))
+        crop = _ps_history_crop(row["year"], season_year, previous_crop, cdl_rotation,
+                                season)
+        c.drawString(left + 90, y, _ps_fit_text(crop, "Helvetica", _PS_MIN_PT, 100))
         pct = row.get("pct_above_020")
         c.setFillColor(colors.HexColor("#EEF0F2" if pct is not None else "#D0D7DE"))
         c.rect(bar_x, y - 3, bar_w, 16, stroke=0, fill=1)

@@ -235,7 +235,8 @@ def fetch_ndvi_for_field(
     count = field_count
 
     # Extract actual scene acquisition dates from the collection
-    scene_meta: Dict[str, Any] = {"count": count, "earliest_date": None, "latest_date": None}
+    scene_meta: Dict[str, Any] = {"count": count, "earliest_date": None,
+                                  "latest_date": None, "n_dates": None}
     try:
         timestamps_ms = (
             collection
@@ -246,6 +247,10 @@ def fetch_ndvi_for_field(
         if timestamps_ms:
             scene_meta["earliest_date"] = datetime.utcfromtimestamp(timestamps_ms[0]  / 1000)
             scene_meta["latest_date"]   = datetime.utcfromtimestamp(timestamps_ms[-1] / 1000)
+            # Several tiles from one satellite pass share a date
+            scene_meta["n_dates"] = len({
+                datetime.utcfromtimestamp(t / 1000).date() for t in timestamps_ms
+            })
     except Exception:
         pass  # scene dates are informational — don't block the fetch
 

@@ -37,7 +37,7 @@ from src.report_generator import (
     generate_producer_summary,
     generate_45z_verification_report,
 )
-from src.field_messages import cover_status_line, is_good_cover, pct_above_020
+from src.field_messages import cover_status_line, is_good_cover, pct_above_020, season_for
 from src.qc_utils import qc_signals
 from src.cdl_utils import (
     boundary_to_ee_geometry,
@@ -285,10 +285,14 @@ with st.sidebar:
                 ndvi_start=ndvi_start,
                 ndvi_end=ndvi_end,
             )
+            _pv_season = (
+                "  \nSeason: **{} {}** cover crop".format(*season_for(termination_date))
+                if termination_date else ""
+            )
             st.info(
                 f"🛰️ **NDVI window to be used:** "
                 f"{_pv_from:%b %d, %Y} – {_pv_to:%b %d, %Y}  \n"
-                f"Source: {_pv_src}"
+                f"Source: {_pv_src}{_pv_season}"
             )
         except Exception:
             st.warning("Enter a valid Start/End as MM-DD to preview the NDVI window.")
@@ -405,6 +409,7 @@ if ndvi_mode == "Auto (Sentinel-2 API)":
             latest_scene  = scene_meta.get("latest_date")
             earliest_scene = scene_meta.get("earliest_date")
             scene_count   = scene_meta.get("count", 0)
+            st.session_state.ndvi_scene_dates = scene_meta.get("n_dates")
             if latest_scene:
                 st.session_state.ndvi_scene_latest  = latest_scene.strftime("%b %d, %Y")
                 st.session_state.ndvi_scene_earliest = (
@@ -1511,7 +1516,7 @@ _cdl_rotation = (
     if st.session_state.get("cdl_rotation_bkey") == _cdl_bkey else None
 )
 _cdl_prev = confident_previous_crop(_cdl_rotation or [])
-if (_cdl_prev and termination_date and termination_date.month >= 8
+if (_cdl_prev and termination_date and season_for(termination_date)[0] == "Fall"
         and _cdl_prev["year"] != termination_date.year):
     _cdl_prev = None  # that was the summer before the one this cover followed
 col_a, col_b, col_c = st.columns(3)
@@ -1648,19 +1653,21 @@ with col_prod:
                 st.error(f"PDF generation failed: {pdf_exc}")
 
 with col_sum:
-    st.caption("One-page fall summary for the producer.")
+    st.caption("One-page spring or fall summary for the producer.")
     if st.button("🌾 Producer Summary", use_container_width=True,
                  disabled=termination_date is None):
         with st.spinner("Generating producer summary..."):
             try:
-                _season_year = termination_date.year
+                _season, _season_year = season_for(termination_date)
+                # CDL crop years behind the four history rows
+                _first_crop = _season_year - (3 if _season == "Fall" else 4)
                 _history, _cdl_rows = None, list(_cdl_rotation or [])
                 if SENTINEL_AVAILABLE:
                     try:
                         init_gee_from_streamlit_secrets()
                         _history = _history_cached(field_boundary, termination_date)
                         _have = {r["year"] for r in _cdl_rows}
-                        _need = [y for y in range(_season_year - 3, _season_year)
+                        _need = [y for y in range(_first_crop, _season_year)
                                  if y not in _have]
                         if _need:
                             _geom = boundary_to_ee_geometry(field_boundary)
@@ -1676,6 +1683,8 @@ with col_sum:
                     ndvi_scene_from=st.session_state.ndvi_scene_earliest,
                     ndvi_scene_to=st.session_state.ndvi_scene_latest,
                     pixel_aspect=float(_pixel_aspect),
+                    termination=termination_date,
+                    scene_dates=st.session_state.get("ndvi_scene_dates"),
                 )
                 st.download_button(
                     label="⬇️ Download Producer Summary PDF",
@@ -1693,10 +1702,11 @@ with col_sum:
         _residue_crop = next(
             (c for c in ("corn", "soybean")
              if residue_system.startswith(f"No-till {c}")), None)
-        if not _crop:
+        _season, _year = season_for(termination_date)
+        if not _crop and _season == "Fall":
             st.warning(f"Previous crop is blank, so the summary will show no crop "
-                       f"for Fall {termination_date.year}.")
-        elif _residue_crop and _residue_crop not in _crop.lower():
+                       f"for Fall {_year}.")
+        elif _crop and _residue_crop and _residue_crop not in _crop.lower():
             st.warning(f"Previous crop is “{_crop}” but the sidebar residue system is "
                        f"“{residue_system}”. The erosion numbers use the residue system.")
 

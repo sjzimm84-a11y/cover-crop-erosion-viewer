@@ -116,3 +116,42 @@ def test_current_fall_crop_is_only_what_was_entered():
     assert _ps_history_crop(2026, 2026, "Soybeans", cdl) == "Soybeans"
     assert _ps_history_crop(2026, 2026, None, cdl) == "—"
     assert _ps_history_crop(2025, 2026, "Soybeans", cdl) == "Corn"
+
+
+def test_spring_crop_rows_use_prior_year_cdl():
+    from src.report_generator import _ps_history_crop
+
+    cdl = [
+        {"year": 2025, "label": "Corn", "dominant_class": "Corn", "dominant_pct": 98.0},
+        {"year": 2024, "label": "Soybeans", "dominant_class": "Soybeans", "dominant_pct": 97.0},
+    ]
+    assert _ps_history_crop(2026, 2026, None, cdl, "Spring") == "Corn"
+    assert _ps_history_crop(2025, 2026, None, cdl, "Spring") == "Soybeans"
+    assert _ps_history_crop(2026, 2026, "Corn silage", cdl, "Spring") == "Corn silage"
+    assert _ps_history_crop(2025, 2026, None, cdl, "Fall") == "Corn"
+
+
+def test_season_for():
+    from datetime import date
+    from src.field_messages import season_for
+
+    assert season_for(date(2026, 5, 1)) == ("Spring", 2026)
+    assert season_for(date(2026, 7, 31)) == ("Spring", 2026)
+    assert season_for(date(2026, 8, 1)) == ("Fall", 2026)
+
+
+def test_spring_summary_wording():
+    from datetime import date
+
+    pdf = generate_producer_summary(**_fixture(
+        termination=date(2026, 5, 1), scene_dates=1,
+        ndvi_scene_from="Apr 18, 2026", ndvi_scene_to="Apr 18, 2026",
+        scene_count=3, previous_crop=None,
+    ))
+    assert _page_count(pdf) == 1
+    text = _page_text(pdf)
+    assert b"Spring 2026" in text and b"Fall" not in text
+    assert b"this spring" in text
+    assert b"Terminated May" in text
+    assert b"3 clear images from 1 date" in text
+    assert min(_drawn_font_sizes(pdf)) >= 14
